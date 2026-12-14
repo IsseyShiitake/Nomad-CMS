@@ -421,3 +421,46 @@ describe('vercel-direct image upload never overwrites (audit 2026-12-14, D4)', (
     expect(files).toContain('images/photo-2.jpg');
   });
 });
+
+describe('vercel-direct project name validation (audit 2026-12-14, B1 sweep)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('rejects dot-segment project names without a Vercel call', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put({
+      platform: 'vercel',
+      owner: 'octocat',
+      token: 'v-secret',
+      accountId: null,
+      accountName: 'Octo',
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      tokenInvalid: false,
+    });
+    const fetchSpy = vi.fn(async () => new Response('{"message":"unmocked"}', { status: 404 }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    for (const attack of ['/vercel/%2E%2E/pages', '/vercel/%2E/pages', '/vercel/a%2Fb/pages']) {
+      const response = await repositoryRoutes.handle(
+        attack,
+        new Request(`http://localhost/api/repositories${attack}`, {
+          headers: { Cookie: `__Host-cms_session=${adminSession}` },
+        }),
+        ctx,
+      );
+      expect(response.status, attack).toBe(404);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});

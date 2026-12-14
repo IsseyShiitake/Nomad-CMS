@@ -188,3 +188,28 @@ export function suffixedImageName(name: string, n: number): string {
   if (dot <= 0) return `${name}-${n}`;
   return `${name.slice(0, dot)}-${n}${name.slice(dot)}`;
 }
+
+/**
+ * Validates a repository path used for LISTING directory contents
+ * (audit 2026-12-14, B1: the contents route used to forward decoded
+ * traversal segments straight into the GitHub API URL).
+ *
+ * Rejects: empty segments (`a//b`, a trailing slash), `.` and `..`
+ * (traversal), backslashes, absolute paths, and control characters.
+ * Hidden segments (a leading dot, e.g. `.github`) stay LISTABLE — admins
+ * browse them today.
+ *
+ * The empty path (the repository root) is the CALLER's case: this helper
+ * returns null for it on purpose.
+ */
+export function safeListingPath(path: string): string | null {
+  if (path === '') return null;
+  if (path.startsWith('/') || path.startsWith('\\')) return null;
+  const segments = path.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') return null;
+    if (segment.includes('\\')) return null;
+    if (/[\u0000-\u001f\u007f]/.test(segment)) return null;
+  }
+  return segments.join('/');
+}

@@ -46,6 +46,19 @@ export async function resolveDirect(
     // is invisible to them (it does not appear in their repository list).
     return jsonError('not_found', 'Repository not found', 404);
   }
+  // The project name reaches the Vercel API URL path. encodeURIComponent
+  // neutralizes `/` and `?`, but a bare `.`/`..` still pops a URL segment
+  // (GET /v9/projects/.. resolves to /v9/) — reject those shapes here
+  // (audit 2026-12-14, B1 sweep).
+  if (
+    !repoName ||
+    repoName === '.' ||
+    repoName === '..' ||
+    /[\\/?#]/.test(repoName) ||
+    /[\u0000-\u001f\u007f]/.test(repoName)
+  ) {
+    return jsonError('not_found', 'Repository not found', 404);
+  }
   const connections = new ConnectionStore(ctx.env.SESSION_KV, await resolveEncryptionKey(ctx.env));
   const record: ConnectionRecord | null = await connections.get(login, 'vercel');
   if (!record) {

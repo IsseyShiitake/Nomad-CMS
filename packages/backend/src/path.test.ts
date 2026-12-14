@@ -14,6 +14,7 @@ import {
   encodePath,
   safeAssetPath,
   sanitizeImageFileName,
+  safeListingPath,
   safePagePath,
   suffixedImageName,
   toPageRelativePath,
@@ -144,5 +145,30 @@ describe('suffixedImageName (audit 2026-12-14, D4)', () => {
 
   it('handles extensionless names', () => {
     expect(suffixedImageName('photo', 2)).toBe('photo-2');
+  });
+});
+
+describe('safeListingPath (audit 2026-12-14, B1)', () => {
+  it('accepts normal and hidden listing paths', () => {
+    expect(safeListingPath('docs')).toBe('docs');
+    expect(safeListingPath('docs/sub/deep.html')).toBe('docs/sub/deep.html');
+    expect(safeListingPath('.github')).toBe('.github');
+    expect(safeListingPath('.github/workflows')).toBe('.github/workflows');
+  });
+
+  it('rejects traversal, empty segments, backslashes, absolute and control paths', () => {
+    expect(safeListingPath('..')).toBeNull();
+    expect(safeListingPath('.')).toBeNull();
+    expect(safeListingPath('a/../../b')).toBeNull();
+    expect(safeListingPath('a//b')).toBeNull();
+    expect(safeListingPath('/a')).toBeNull();
+    expect(safeListingPath('a\\b')).toBeNull();
+    expect(safeListingPath('a\u0000b')).toBeNull();
+    // The root is the caller's case, not the helper's.
+    expect(safeListingPath('')).toBeNull();
+  });
+
+  it('lets a literal %2E%2E segment pass as a filename', () => {
+    expect(safeListingPath('%2E%2E')).toBe('%2E%2E');
   });
 });

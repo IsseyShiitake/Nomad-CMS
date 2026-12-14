@@ -9,7 +9,7 @@
  * never logged or returned to the frontend.
  */
 
-import { encodePath, MAX_PAGE_BYTES } from '@cms/shared';
+import { encodePath, MAX_PAGE_BYTES, safeListingPath } from '@cms/shared';
 import type {
   ImageAsset,
   Repository,
@@ -17,6 +17,28 @@ import type {
   UserProfile,
 } from '@cms/shared';
 import { bytesToBase64 } from '../../core/encoding';
+
+/**
+ * Thrown when a repository path is unsafe (traversal, empty segments,
+ * absolute, control characters) — rejected BEFORE any `fetch`
+ * (audit 2026-12-14, B1). No caller can smuggle a path out of the
+ * repository through any client method; the routes map this to
+ * 400 invalid_path.
+ */
+export class UnsafePathError extends Error {
+  constructor() {
+    super('Unsafe repository path');
+    this.name = 'UnsafePathError';
+  }
+}
+
+/** Rejects an unsafe repository path before it can reach a URL. The empty
+ * path is the repository root — a legitimate listing target. */
+function assertSafePath(path: string): void {
+  if (path !== '' && safeListingPath(path) === null) {
+    throw new UnsafePathError();
+  }
+}
 
 /**
  * Computes the git blob sha of raw bytes: SHA-1 over
@@ -298,6 +320,7 @@ export class GitHubClient {
     path: string,
     ref?: string,
   ): Promise<RepositoryFile[]> {
+    assertSafePath(path);
     const encodedPath = path ? `/${encodePath(path)}` : '';
     const refQuery = ref ? `?ref=${encodeURIComponent(ref)}` : '';
     const data: GitHubContentEntry[] = await this.request(
@@ -314,6 +337,7 @@ export class GitHubClient {
 
   /** Reads a file's raw decoded content from a repository (optionally at a ref). */
   async readFile(owner: string, repo: string, path: string, ref?: string): Promise<ReadFileResult> {
+    assertSafePath(path);
     const refQuery = ref ? `?ref=${encodeURIComponent(ref)}` : '';
     const data: GitHubFile = await this.request(
       `/repos/${owner}/${repo}/contents/${encodePath(path)}${refQuery}`,
@@ -373,6 +397,7 @@ export class GitHubClient {
    * repository's default branch without a prior metadata request.
    */
   async readRawFile(owner: string, repo: string, path: string, ref?: string): Promise<Uint8Array> {
+    assertSafePath(path);
     const response = await fetch(
       `https://raw.githubusercontent.com/${owner}/${repo}/${ref ? encodeURIComponent(ref) : 'HEAD'}/${encodePath(path)}`,
       {
@@ -406,6 +431,7 @@ export class GitHubClient {
     message: string,
     branch?: string,
   ): Promise<{ path: string; sha: string }> {
+    assertSafePath(path);
     const body: Record<string, string> = {
       message,
       content: this.encodeBase64(content),
@@ -448,6 +474,7 @@ export class GitHubClient {
     existingSha: string | null = null,
     branch?: string,
   ): Promise<ImageAsset> {
+    assertSafePath(path);
     const body: Record<string, string> = {
       message,
       content: this.encodeBase64Bytes(bytes),
