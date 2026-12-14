@@ -825,3 +825,108 @@ describe('DomHtmlParser image src clearing (audit 2026-11-15 papercut)', () => {
     expect(outcome.document?.sourceHtml).toContain('src=""');
   });
 });
+describe('DomHtmlParser element uid identity (audit 2026-12-14, D5)', () => {
+  const GALLERY = `
+  <!doctype html>
+  <html>
+    <head><title>Gallery</title></head>
+    <body>
+      <h1>Gallery</h1>
+      <p>Intro</p>
+      <img src="/old.png" alt="Old" />
+    </body>
+  </html>
+`;
+
+  it('assigns a unique non-empty uid to every element', () => {
+    const doc = parser.parse(GALLERY, 'generic');
+    const uids = doc.elements.map((element) => element.uid);
+    expect(uids.every((uid) => typeof uid === 'string' && uid.length > 0)).toBe(true);
+    expect(new Set(uids).size).toBe(uids.length);
+  });
+
+  it('keeps an element uid across a text edit', () => {
+    const doc = parser.parse(GALLERY, 'generic');
+    const before = doc.elements.find((e) => e.tagName === 'p')!;
+    const outcome = parser.apply(doc, {
+      elementId: before.id,
+      type: 'edit-text',
+      value: 'Changed',
+    });
+    const after = outcome.document!.elements.find((e) => e.textContent === 'Changed')!;
+    expect(after.uid).toBe(before.uid);
+  });
+
+  it('keeps an element uid across a src edit', () => {
+    const doc = parser.parse(GALLERY, 'generic');
+    const before = doc.elements.find((e) => e.tagName === 'img')!;
+    const outcome = parser.apply(doc, {
+      elementId: before.id,
+      type: 'replace-image',
+      value: '/new.png',
+    });
+    const after = outcome.document!.elements.find((e) => e.src === '/new.png')!;
+    expect(after.uid).toBe(before.uid);
+  });
+
+  it('keeps every existing uid across a sibling insert, and gives the insert a fresh one', () => {
+    const doc = parser.parse(GALLERY, 'generic');
+    const h1 = doc.elements.find((e) => e.tagName === 'h1')!;
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+    const beforeUids = new Set(doc.elements.map((e) => e.uid));
+
+    const outcome = parser.apply(doc, {
+      elementId: p.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'p',
+    });
+    const elements = outcome.document!.elements;
+    const inserted = elements.find((e) => e.textContent === 'New p')!;
+    // The inserted element's uid is brand new…
+    expect(beforeUids.has(inserted.uid)).toBe(false);
+    // …and every surviving element keeps its own uid.
+    expect(elements.find((e) => e.uid === h1.uid)?.tagName).toBe('h1');
+    expect(elements.find((e) => e.uid === p.uid)?.textContent).toBe('Intro');
+    expect(elements.find((e) => e.uid === img.uid)?.tagName).toBe('img');
+  });
+
+  it('keeps a sibling uid across the delete of another element', () => {
+    const doc = parser.parse(GALLERY, 'generic');
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+    const outcome = parser.apply(doc, { elementId: p.id, type: 'delete', value: null });
+    const after = outcome.document!.elements.find((e) => e.uid === img.uid);
+    expect(after?.tagName).toBe('img');
+  });
+
+  it('gives the fresh image inside a cloned wrapper unit a fresh uid while others keep theirs', () => {
+    const gallery = `
+  <!doctype html>
+  <html>
+    <body>
+      <figure><img src="/a.png" alt="A"></figure>
+      <figure><img src="/b.png" alt="B"></figure>
+    </body>
+  </html>`;
+    const doc = parser.parse(gallery, 'generic');
+    const a = doc.elements.find((e) => e.src === '/a.png')!;
+    const b = doc.elements.find((e) => e.src === '/b.png')!;
+    const beforeUids = new Set(doc.elements.map((e) => e.uid));
+
+    const outcome = parser.apply(doc, {
+      elementId: b.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    const elements = outcome.document!.elements;
+    // Document order: A, B, fresh placeholder.
+    expect(elements.map((e) => e.src)).toEqual(['/a.png', '/b.png', '/images/placeholder.png']);
+    const fresh = elements.find((e) => e.src === '/images/placeholder.png')!;
+    expect(beforeUids.has(fresh.uid)).toBe(false);
+    expect(elements.find((e) => e.uid === a.uid)?.src).toBe('/a.png');
+    expect(elements.find((e) => e.uid === b.uid)?.src).toBe('/b.png');
+  });
+});

@@ -173,16 +173,20 @@ export class InMemoryEditorController implements EditorController {
   /** SHA of the last loaded/saved file, used for optimistic concurrency. */
   private fileSha: string | null = null;
 
-  /** elementId → local file awaiting upload on the next save. */
-  private readonly pendingImageUploads = new Map<string, File>();
+  /**
+   * element uid → local file awaiting upload on the next save (D5). Keyed by
+   * the position-independent uid, not the selector id: structural edits
+   * renumber selector ids, and a photo must follow its own image.
+   */
+  private pendingImageUploads = new Map<string, File>();
 
   /**
-   * elementId → committed image path for images already uploaded in the
+   * element uid → committed image path for images already uploaded in the
    * current save attempt. Kept across retries so a failed save (e.g. a
    * merge conflict on the HTML commit) does not re-upload the same files
    * and orphan duplicate blobs in the repo.
    */
-  private readonly committedImagePaths = new Map<string, string>();
+  private committedImagePaths = new Map<string, string>();
 
   /**
    * Flatten risks recorded at EDIT time: an element whose pre-edit state had
@@ -198,10 +202,18 @@ export class InMemoryEditorController implements EditorController {
   images: ImageAsset[] = [];
 
   /**
-   * Undo snapshots. Each carries the risk-map era alongside the document so
-   * undoing an edit also un-records the flatten risk that edit introduced.
+   * Undo snapshots. Each carries the risk-map era AND COPIES of both image
+   * queues alongside the document, so undoing a document change also
+   * restores the queued-photo state of the moment before that edit (D5):
+   * a photo queued for an element an edit inserted comes back with it, a
+   * photo queued for an element an edit deleted stays deleted with it.
    */
-  private readonly undoStack: Array<{ document: EditableDocument; risks: Map<string, FlattenRisk> }> = [];
+  private readonly undoStack: Array<{
+    document: EditableDocument;
+    risks: Map<string, FlattenRisk>;
+    pending: Map<string, File>;
+    committed: Map<string, string>;
+  }> = [];
 
   pagePath = '';
   document: EditableDocument | null = null;
@@ -256,6 +268,10 @@ export class InMemoryEditorController implements EditorController {
     // disables mode switching with unsaved changes), so sourceHtml equals
     // the last loaded/saved content and no edit is lost by re-parsing.
     this.document = this.parser.parse(this.document.sourceHtml, mode);
+    // A re-parse assigns all-fresh uids; nothing can still be queued (the
+    // document is clean), but pruning keeps that invariant true rather
+    // than assumed.
+    this.pruneQueuedUploads();
     this.undoStack.length = 0;
     this.canUndo = false;
   }
@@ -286,11 +302,14 @@ export class InMemoryEditorController implements EditorController {
     }
 
     // Successful edits mark the document dirty, push an undo snapshot (with
-    // the risk map as it was BEFORE the edit) and — for text edits to
-    // elements that carried flattenable children — record the flatten risk.
+    // the risk map AND both image queues as they were BEFORE the edit) and —
+    // for text edits to elements that carried flattenable children — record
+    // the flatten risk.
     this.document = outcome.document;
     this.isDirty = true;
     const risksBefore = new Map(this.flattenRisks);
+    const pendingBefore = new Map(this.pendingImageUploads);
+    const committedBefore = new Map(this.committedImagePaths);
     if (operation.type === 'delete') {
       // A deleted element's flatten risk must not keep firing the save
       // confirmation for content that no longer exists (N4, false positive).
@@ -301,10 +320,40 @@ export class InMemoryEditorController implements EditorController {
         preview: (target.textContent ?? '').slice(0, 60),
       });
     }
-    this.undoStack.push({ document: previous, risks: risksBefore });
+    this.undoStack.push({
+      document: previous,
+      risks: risksBefore,
+      pending: pendingBefore,
+      committed: committedBefore,
+    });
     this.canUndo = true;
     this.saveError = null;
+
+    // Queued-photo hygiene (D5):
+    //  - a manual replace-image (picker or typed src) is the user's later,
+    //    explicit choice for this element — any queued file and committed
+    //    path for it is cancelled, or the save would commit the earlier one;
+    //  - entries whose element is no longer in the document are dropped
+    //    (they still live in the undo snapshot this edit just pushed).
+    if (operation.type === 'replace-image' && target) {
+      this.pendingImageUploads.delete(target.uid);
+      this.committedImagePaths.delete(target.uid);
+    }
+    this.pruneQueuedUploads();
     return { document: outcome.document, error: null };
+  }
+
+  /** Drops queued-upload entries whose element is no longer in the
+   * document (undo snapshots keep their own copies). */
+  private pruneQueuedUploads(): void {
+    if (!this.document) return;
+    const live = new Set(this.document.elements.map((element) => element.uid));
+    for (const uid of [...this.pendingImageUploads.keys()]) {
+      if (!live.has(uid)) this.pendingImageUploads.delete(uid);
+    }
+    for (const uid of [...this.committedImagePaths.keys()]) {
+      if (!live.has(uid)) this.committedImagePaths.delete(uid);
+    }
   }
 
   /** Reverts the last edit operation, if any. Blocked while a save is in
@@ -323,9 +372,12 @@ export class InMemoryEditorController implements EditorController {
     this.isDirty = true;
     this.saveError = null;
 
-    // Image uploads queued for an undone edit remain pending: the
-    // user may re-apply the edit, and uploads are only committed on
-    // save. Undoing a document change does not discard queued files.
+    // Undo restores the queued-photo state together with the document (D5):
+    // the snapshot's queue copies are the state of the moment BEFORE the
+    // undone edit — a photo queued for an element that edit inserted (or
+    // removed) comes back with the document.
+    this.pendingImageUploads = new Map(previous.pending);
+    this.committedImagePaths = new Map(previous.committed);
     this.canUndo = this.undoStack.length > 0;
   }
 
@@ -341,9 +393,20 @@ export class InMemoryEditorController implements EditorController {
     return Array.from(this.flattenRisks.values());
   }
 
-  /** Registers a local file to be uploaded for an element on save. */
+  /**
+   * Registers a local file to be uploaded for an element on save. The
+   * element's src is not changed until the upload succeeds during save.
+   *
+   * The element is resolved to its uid at call time (D5): the queue is
+   * keyed by identity, so the photo follows this element across later
+   * structural edits. Registering a file REPLACES any earlier queued file
+   * and any committed path for the same element — the later choice wins.
+   */
   registerImageUpload(elementId: string, file: File): void {
-    this.pendingImageUploads.set(elementId, file);
+    const element = this.document?.elements.find((entry) => entry.id === elementId);
+    if (!element) return;
+    this.pendingImageUploads.set(element.uid, file);
+    this.committedImagePaths.delete(element.uid);
     this.isDirty = true;
     this.saveError = null;
   }
@@ -375,8 +438,8 @@ export class InMemoryEditorController implements EditorController {
       if (
         element.tagName === 'img' &&
         element.src === PLACEHOLDER_SRC &&
-        !this.pendingImageUploads.has(element.id) &&
-        !this.committedImagePaths.has(element.id)
+        !this.pendingImageUploads.has(element.uid) &&
+        !this.committedImagePaths.has(element.uid)
       ) {
         return 'placeholder_image';
       }
@@ -413,23 +476,30 @@ export class InMemoryEditorController implements EditorController {
     try {
       // Phase 1 — upload pending images. Reuse paths already committed in a
       // prior (failed) attempt so retries are idempotent and do not create
-      // duplicate image blobs in the repository.
+      // duplicate image blobs in the repository. Entries are keyed by uid;
+      // an entry whose element is no longer in the document (a stale entry
+      // that slipped past pruning) is skipped, never thrown on.
       const srcUpdates = new Map<string, string>();
-      for (const [elementId, file] of this.pendingImageUploads) {
-        const existing = this.committedImagePaths.get(elementId);
+      for (const [uid, file] of this.pendingImageUploads) {
+        if (!this.document.elements.some((element) => element.uid === uid)) continue;
+        const existing = this.committedImagePaths.get(uid);
         const path = existing ?? (await this.imageManager.uploadImage(this.owner, this.repo, file)).path;
-        this.committedImagePaths.set(elementId, path);
-        srcUpdates.set(elementId, path);
+        this.committedImagePaths.set(uid, path);
+        srcUpdates.set(uid, path);
       }
 
       // Phase 2 — apply src updates and serialize the final HTML. The src
       // written into the page must be relative to the PAGE's folder: the
       // upload answers with a repository path, which the browser would
-      // resolve against the page's folder (audit 2026-12-14, T8).
+      // resolve against the page's folder (audit 2026-12-14, T8). Each
+      // element's CURRENT selector id is resolved by uid — structural edits
+      // since the upload was queued may have renumbered it.
       let document = this.document;
-      for (const [elementId, src] of srcUpdates) {
+      for (const [uid, src] of srcUpdates) {
+        const element = document.elements.find((entry) => entry.uid === uid);
+        if (!element) continue;
         const outcome = this.parser.apply(document, {
-          elementId,
+          elementId: element.id,
           type: 'replace-image',
           value: toPageRelativePath(src, this.pagePath),
         });

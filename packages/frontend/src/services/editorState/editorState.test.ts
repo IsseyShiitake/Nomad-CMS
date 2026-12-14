@@ -13,6 +13,7 @@ import { ApiClientError } from '@/api/client';
 import type { ImageAsset } from '@cms/shared';
 import type { ImageManager } from '@/services/images';
 import { DomHtmlParser } from '@/services/htmlParser';
+import type { EditableDocument, EditableElement } from '@/services/htmlParser';
 import { InMemoryEditorController } from './index';
 
 vi.mock('@/api', () => ({
@@ -604,5 +605,220 @@ describe('InMemoryEditorController save writes page-relative image srcs (audit 2
   it('commits ../../images/cat.jpg two folders deep', async () => {
     const committedContent = await saveWithUpload('blog/2026/post.html', BLOG_FIXTURE);
     expect(committedContent).toContain('src="../../images/cat.jpg"');
+  });
+});
+
+describe('InMemoryEditorController queued photos follow their own image (audit 2026-12-14, D5)', () => {
+  /** Upload stub that answers by file name. */
+  function imageManagerByFile(): ImageManager {
+    return {
+      uploadImage: async (_owner: string, _repo: string, file: File): Promise<ImageAsset> => ({
+        path: `images/${file.name}`,
+        name: file.name,
+        size: 10,
+        mimeType: 'image/jpeg',
+        sha: `sha-${file.name}`,
+        updatedAt: null,
+      }),
+      listImages: async () => [],
+    };
+  }
+
+  const PAGE_FIXTURE = `<!doctype html>
+<html><head><title>T</title></head><body>
+  <h1>Hello</h1>
+  <img src="/old.png" alt="old" />
+</body></html>`;
+
+  const GALLERY_FIXTURE = `<!doctype html>
+<html><head><title>T</title></head><body>
+  <figure><img src="/a.png" alt="A"></figure>
+  <figure><img src="/b.png" alt="B"></figure>
+</body></html>`;
+
+  async function loadedController(
+    fixture: string,
+    pagePath = 'index.html',
+  ): Promise<InMemoryEditorController> {
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: imageManagerByFile(),
+    });
+    vi.mocked(getPage).mockResolvedValue({
+      path: pagePath,
+      content: fixture,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.loadPage(pagePath, 'generic');
+    return controller;
+  }
+
+  function file(name: string): File {
+    return new File([new Uint8Array([1])], name, { type: 'image/jpeg' });
+  }
+
+  /** The element(s) of `doc` whose uid was not in `previous`. */
+  function newElements(previous: EditableDocument, doc: EditableDocument): EditableElement[] {
+    const before = new Set(previous.elements.map((e) => e.uid));
+    return doc.elements.filter((e) => !before.has(e.uid));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('T1: insert, pick, delete — save succeeds with zero uploads', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const doc = controller.document!;
+    const fresh = doc.elements.find((e) => e.src === '/images/placeholder.png')!;
+    controller.registerImageUpload(fresh.id, file('cat.jpg'));
+    const del = controller.applyEdit({
+      elementId: fresh.id, type: 'delete', value: null,
+    });
+    expect(del.error).toBeNull();
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    // The placeholder was deleted before the save: no upload, no committed photo.
+    expect(savePage).toHaveBeenCalledTimes(1);
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).not.toContain('images/cat.jpg');
+    expect(committed).not.toContain('/images/placeholder.png');
+  });
+
+  it('T1-undo: insert, pick, delete, undo — the save uploads the file once', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    controller.registerImageUpload(fresh.id, file('cat.jpg'));
+    controller.applyEdit({ elementId: fresh.id, type: 'delete', value: null });
+    controller.undo();
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).toContain('images/cat.jpg');
+  });
+
+  it('T2: insert, pick, undo — save succeeds with zero uploads and no new image', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    controller.registerImageUpload(fresh.id, file('cat.jpg'));
+    controller.undo();
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    expect(savePage).toHaveBeenCalledTimes(1);
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).not.toContain('images/cat.jpg');
+    expect(committed).not.toContain('/images/placeholder.png');
+  });
+
+  it('T2-redo: a re-inserted element is fresh — no queued file follows it', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const freshUid = fresh.uid;
+    controller.registerImageUpload(fresh.id, file('cat.jpg'));
+    controller.undo();
+    controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const redo = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    expect(redo.uid).not.toBe(freshUid);
+
+    await controller.save();
+    // The fresh placeholder has no queued file: the save is blocked by the
+    // placeholder guard, and nothing is uploaded.
+    expect(controller.saveError).toBe('placeholder_image');
+    expect(savePage).not.toHaveBeenCalled();
+  });
+
+  it('T3: a picked file, then replace-image — the later choice wins, zero uploads', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.registerImageUpload(img.id, file('cat.jpg'));
+    const outcome = controller.applyEdit({
+      elementId: img.id, type: 'replace-image', value: 'images/old.png',
+    });
+    expect(outcome.error).toBeNull();
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).toContain('src="images/old.png"');
+    expect(committed).not.toContain('images/cat.jpg');
+  });
+
+  it('T4: two queued photos land on their own images in a wrapper grid', async () => {
+    const controller = await loadedController(GALLERY_FIXTURE);
+    const before = controller.document!;
+    const b = before.elements.find((e) => e.src === '/b.png')!;
+
+    // Insert below B, queue cat.jpg for the new row.
+    controller.applyEdit({ elementId: b.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const afterFirst = controller.document!;
+    const below = newElements(before, afterFirst)[0]!;
+    controller.registerImageUpload(below.id, file('cat.jpg'));
+
+    // Insert above B (B's id may have shifted; find it by uid), queue dog.png.
+    const bNow = controller.document!.elements.find((e) => e.uid === b.uid)!;
+    controller.applyEdit({ elementId: bNow.id, type: 'insert-above', value: null, insertTag: 'img' });
+    const above = newElements(afterFirst, controller.document!)[0]!;
+    controller.registerImageUpload(above.id, file('dog.png'));
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    const srcs = Array.from(committed.matchAll(/src="([^"]+)"/g)).map((m) => m[1]);
+    expect(srcs).toEqual(['/a.png', 'images/dog.png', '/b.png', 'images/cat.jpg']);
+    expect(committed).toContain('src="/b.png" alt="B"');
+  });
+
+  it('T4b: a second save after filling every placeholder commits exactly once', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
+    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+
+    await controller.save();
+    expect(controller.saveError).toBe('placeholder_image');
+    expect(savePage).not.toHaveBeenCalled();
+
+    const imgNow = controller.document!.elements.find((e) => e.src === '/old.png')!;
+    controller.registerImageUpload(imgNow.id, file('cat.jpg'));
+    controller.registerImageUpload(fresh.id, file('dog.png'));
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    expect(savePage).toHaveBeenCalledTimes(1);
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).toContain('images/cat.jpg');
+    expect(committed).toContain('images/dog.png');
+  });
+
+  it('skips a stale queued entry instead of throwing', async () => {
+    const controller = await loadedController(PAGE_FIXTURE);
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.registerImageUpload(img.id, file('cat.jpg'));
+    // Replace the document with one that no longer contains the element
+    // without going through applyEdit (no pruning ran).
+    controller.updateDocument(
+      new DomHtmlParser().parse(
+        '<!doctype html><html><body><h1>Only</h1></body></html>',
+        'generic',
+      ),
+    );
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    expect(savePage).toHaveBeenCalledTimes(1);
   });
 });
