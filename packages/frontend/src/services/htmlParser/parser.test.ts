@@ -930,3 +930,137 @@ describe('DomHtmlParser element uid identity (audit 2026-12-14, D5)', () => {
     expect(elements.find((e) => e.uid === b.uid)?.src).toBe('/b.png');
   });
 });
+
+describe('DomHtmlParser whitespace handling (audit 2026-12-14, T5)', () => {
+  const WRAPPED = `
+  <!doctype html>
+  <html>
+    <body>
+      <p>
+    Welcome to our studio. We make things
+    with care and ship them worldwide.
+  </p>
+    </body>
+  </html>`;
+
+  it('shows a source-wrapped paragraph as the browser renders it (no line breaks)', () => {
+    const doc = parser.parse(WRAPPED, 'generic');
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    expect(p.textContent).toBe('Welcome to our studio. We make things with care and ship them worldwide.');
+  });
+
+  it('commits a one-word edit without injecting <br>', () => {
+    const doc = parser.parse(WRAPPED, 'generic');
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    const outcome = parser.apply(doc, {
+      elementId: p.id,
+      type: 'edit-text',
+      value: 'Welcome to our studio. We craft things with care and ship them worldwide.',
+    });
+    expect(outcome.error).toBeNull();
+    const committed = outcome.document!.sourceHtml;
+    expect(committed).toContain('We craft things');
+    expect(committed).not.toContain('<br>');
+    // Only the paragraph changed; the rest of the file is byte-identical.
+    expect(committed).toBe(
+      WRAPPED.replace(
+        `<p>
+    Welcome to our studio. We make things
+    with care and ship them worldwide.
+  </p>`,
+        '<p>Welcome to our studio. We craft things with care and ship them worldwide.</p>',
+      ),
+    );
+  });
+
+  it('keeps typed newlines as <br> on whitespace-collapsing elements', () => {
+    const doc = parser.parse(FIXTURE, 'generic');
+    const id = findFirstId(doc, 'p');
+    const outcome = parser.apply(doc, { elementId: id, type: 'edit-text', value: 'Line one\nLine two' });
+    expect(outcome.document!.sourceHtml).toContain('<p>Line one<br>Line two</p>');
+  });
+
+  it('survives an existing break exactly once across an edit', () => {
+    const html = FIXTURE.replace('<p>Original text</p>', '<p>Line one<br>Line two</p>');
+    const doc = parser.parse(html, 'generic');
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    expect(p.textContent).toBe('Line one\nLine two');
+
+    const outcome = parser.apply(doc, {
+      elementId: p.id,
+      type: 'edit-text',
+      value: 'Line one\nLine three',
+    });
+    expect(outcome.document!.sourceHtml).toContain('<p>Line one<br>Line three</p>');
+  });
+
+  it('treats an edit-text with the current text as a no-op (byte-identical source)', () => {
+    const doc = parser.parse(WRAPPED, 'generic');
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    const outcome = parser.apply(doc, {
+      elementId: p.id,
+      type: 'edit-text',
+      value: p.textContent!,
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toBe(WRAPPED);
+  });
+
+  it('collapses whitespace next to a <br> and trims block edges', () => {
+    const html = `
+  <!doctype html>
+  <html><body>
+    <p>Alpha <br> Beta</p>
+    <p>
+      Hello world
+    </p>
+  </body></html>`;
+    const doc = parser.parse(html, 'generic');
+    const [brP, wrappedP] = doc.elements.filter((e) => e.tagName === 'p');
+    expect(brP!.textContent).toBe('Alpha\nBeta');
+    expect(wrappedP!.textContent).toBe('Hello world');
+  });
+
+  it('keeps inline edge spaces', () => {
+    const html = `<p>Read <a data-editable href="x"> this </a> now</p>`;
+    const doc = parser.parse(html, 'editable');
+    const a = doc.elements.find((e) => e.tagName === 'a')!;
+    expect(a.textContent).toBe(' this ');
+  });
+
+  it('keeps <pre> whitespace verbatim and commits typed newlines as real newlines', () => {
+    const html = `<!doctype html><html><body><pre data-editable>  line one
+    line two
+  end</pre></body></html>`;
+    const doc = parser.parse(html, 'editable');
+    const pre = doc.elements.find((e) => e.tagName === 'pre')!;
+    expect(pre.textContent).toBe('  line one\n    line two\n  end');
+
+    const outcome = parser.apply(doc, {
+      elementId: pre.id,
+      type: 'edit-text',
+      value: '  line one\n    edited\n  end',
+    });
+    expect(outcome.error).toBeNull();
+    // jsdom serializes the bare attribute as data-editable=""; the surgical
+    // patch splices the DOM serialization in, keeping the real newlines.
+    expect(outcome.document!.sourceHtml).toContain('<pre data-editable="">  line one\n    edited\n  end</pre>');
+    expect(outcome.document!.sourceHtml).not.toContain('<br>');
+  });
+
+  it('treats an inline white-space:pre style as whitespace-preserving', () => {
+    const html = `<p style="white-space: pre-wrap" data-editable>  keep
+  me</p>`;
+    const doc = parser.parse(html, 'editable');
+    const p = doc.elements.find((e) => e.tagName === 'p')!;
+    expect(p.textContent).toBe('  keep\n  me');
+
+    const outcome = parser.apply(doc, {
+      elementId: p.id,
+      type: 'edit-text',
+      value: '  kept\n  too',
+    });
+    expect(outcome.document!.sourceHtml).toContain('white-space: pre-wrap');
+    expect(outcome.document!.sourceHtml).not.toContain('<br>');
+  });
+});
