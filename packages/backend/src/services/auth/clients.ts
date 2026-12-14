@@ -14,6 +14,26 @@ import { decryptSecret, encryptSecret, importAesKey } from './crypto';
 /** KV key prefix for client records. */
 const CLIENT_PREFIX = 'client:';
 
+/** KV key prefix for per-access guard records (audit 2026-12-14, D3). */
+const GUARD_PREFIX = 'client-guard:';
+
+/**
+ * The per-access guard record (audit 2026-12-14, D3): the durable half of a
+ * revoke, a delete or a password reset. The client record is written by
+ * read-modify-write from many places (login counters, token refresh,
+ * language/approval toggles), so a flag that lives ONLY in the record is
+ * lost the moment a concurrent writer merges an older copy back — a login
+ * in flight resurrects a revoked access. The guard key is written ONLY by
+ * the revoke / reset-password / delete actions and cleared only by create,
+ * so no login-path write can undo it.
+ */
+export interface ClientGuard {
+  /** The access is revoked; wins over any record flag. */
+  revoked?: true;
+  /** Sessions created before this ISO time are invalid (password reset). */
+  sessionsValidFrom?: string;
+}
+
 /** A client access record stored in KV. */
 export interface ClientRecord {
   clientId: string;
@@ -71,12 +91,15 @@ export class ClientStore {
   }
 
   /** Stores a new client record. */
+  /** Stores a new client record and clears any guard a deleted access left
+   * under the same id (a re-created id starts unguarded). */
   async create(record: ClientRecord): Promise<void> {
     await this.kv.put(`${CLIENT_PREFIX}${record.clientId}`, JSON.stringify(record));
+    await this.kv.delete(`${GUARD_PREFIX}${record.clientId}`);
   }
 
-  /** Fetches a client record, or null if missing/corrupt. */
-  async get(clientId: string): Promise<ClientRecord | null> {
+  /** Reads the raw record (no guard merge). */
+  private async getRecord(clientId: string): Promise<ClientRecord | null> {
     const value = await this.kv.get(`${CLIENT_PREFIX}${clientId}`);
     if (!value) return null;
     try {
@@ -84,6 +107,37 @@ export class ClientStore {
     } catch {
       return null;
     }
+  }
+
+  /** Reads the per-access guard, or null when none exists. */
+  async getGuard(clientId: string): Promise<ClientGuard | null> {
+    const value = await this.kv.get(`${GUARD_PREFIX}${clientId}`);
+    if (!value) return null;
+    try {
+      return JSON.parse(value) as ClientGuard;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Merges a patch into the guard (a reset keeps an existing revoke). */
+  async setGuard(clientId: string, patch: ClientGuard): Promise<void> {
+    const existing = await this.getGuard(clientId);
+    await this.kv.put(
+      `${GUARD_PREFIX}${clientId}`,
+      JSON.stringify({ ...existing, ...patch } satisfies ClientGuard),
+    );
+  }
+
+  /** Fetches a client record merged with its guard (revoked is true when
+   * either says so), or null if missing/corrupt. */
+  async get(clientId: string): Promise<ClientRecord | null> {
+    const [record, guard] = await Promise.all([this.getRecord(clientId), this.getGuard(clientId)]);
+    if (!record) return null;
+    if (guard?.revoked) {
+      return { ...record, revoked: true };
+    }
+    return record;
   }
 
   /** Lists all client records, newest first. */
@@ -105,17 +159,32 @@ export class ClientStore {
     return records;
   }
 
-  /** Merges a patch into an existing record (read-modify-write, no TTL). */
+  /**
+   * Merges a patch into an existing record (read-modify-write, no TTL).
+   *
+   * WHY REVOCATION CANNOT LIVE ONLY IN THE RECORD (audit 2026-12-14, D3):
+   * this write is last-write-wins over the whole record — a login in flight
+   * that read a pre-revoke copy merges its stale `revoked: false` back and
+   * un-revokes the access. When the guard says revoked, this method writes
+   * NOTHING and returns null: nothing on the login path can undo the guard.
+   */
   async update(clientId: string, patch: Partial<ClientRecord>): Promise<ClientRecord | null> {
-    const record = await this.get(clientId);
+    const guard = await this.getGuard(clientId);
+    if (guard?.revoked) return null;
+    const record = await this.getRecord(clientId);
     if (!record) return null;
     const updated: ClientRecord = { ...record, ...patch };
     await this.kv.put(`${CLIENT_PREFIX}${clientId}`, JSON.stringify(updated));
     return updated;
   }
 
-  /** Deletes a client record. */
+  /**
+   * Deletes a client record AND writes the guard first: a login in flight
+   * (or a stale write-back of the record) cannot resurrect a deleted
+   * access — the guard keeps saying revoked until a create clears it.
+   */
   async delete(clientId: string): Promise<void> {
+    await this.setGuard(clientId, { revoked: true });
     await this.kv.delete(`${CLIENT_PREFIX}${clientId}`);
   }
 
@@ -133,4 +202,47 @@ export class ClientStore {
       requireApproval: record.requireApproval,
     };
   }
+}
+
+/** The session fields the client-session validity check needs. */
+interface SessionIdentity {
+  /** The access id; absent on legacy client sessions. */
+  clientId?: string | null;
+  /** ISO timestamp of the session's creation. */
+  createdAt?: string;
+}
+
+/**
+ * Decides whether a CLIENT session is currently valid (audit 2026-12-14,
+ * D3) — the one shared rule every route family applies:
+ *
+ *  - `clientId` must be present (a legacy client session without one is
+ *    treated as signed out — the old checks skipped the re-check entirely
+ *    for exactly those sessions);
+ *  - the record must exist and not be revoked — by the record OR the guard;
+ *  - the session must not predate `guard.sessionsValidFrom` (a password
+ *    reset invalidates every earlier session).
+ *
+ * Returns the live (guard-merged) record when valid, null when not.
+ */
+export async function resolveLiveClientRecord(
+  kv: KVNamespace,
+  encryptionKey: string,
+  session: SessionIdentity,
+): Promise<ClientRecord | null> {
+  if (!session.clientId) return null;
+  const store = new ClientStore(kv, encryptionKey);
+  const [record, guard] = await Promise.all([
+    store.get(session.clientId),
+    store.getGuard(session.clientId),
+  ]);
+  if (!record || record.revoked) return null;
+  if (guard?.sessionsValidFrom) {
+    const validFrom = Date.parse(guard.sessionsValidFrom);
+    const createdAt = Date.parse(session.createdAt ?? '');
+    if (Number.isFinite(validFrom) && Number.isFinite(createdAt) && createdAt < validFrom) {
+      return null;
+    }
+  }
+  return record;
 }

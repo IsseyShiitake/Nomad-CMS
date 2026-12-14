@@ -78,6 +78,42 @@ async function data<T>(response: Response): Promise<T> {
   return ((await response.json()) as { data: T }).data;
 }
 
+
+/**
+ * Creates a LIVE client access record and a session bound to it (audit
+ * 2026-12-14, D3: legacy sessions without a clientId are signed out now,
+ * so tests exercising client behavior need a real access).
+ */
+async function liveClientSession(
+  kv: KVNamespace,
+  sessions: SessionManager,
+  token: string,
+): Promise<string> {
+  const store = new ClientStore(kv, KEY);
+  await store.create({
+    clientId: 'acme-corp',
+    label: 'ACME Corp',
+    repo: { owner: 'octocat', repo: 'site' },
+    createdBy: 'octocat',
+    passwordHash: 'hash',
+    salt: 'salt',
+    githubToken: await store.encryptGitHubToken(token),
+    createdAt: '2026-12-14T00:00:00Z',
+    lastUsedAt: null,
+    revoked: false,
+    failedAttempts: 0,
+    lockedUntil: null,
+  });
+  return sessions.createClientSession(
+    token,
+    { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+    { owner: 'octocat', repo: 'site' },
+    'octocat',
+    null,
+    'acme-corp',
+  );
+}
+
 describe('clients routes', () => {
   let kv: KVNamespace;
   let store: Map<string, { value: string }>;
@@ -518,11 +554,7 @@ describe('repository lock', () => {
     kv = mocked.kv;
     ctx = { env: makeEnv(kv) };
     const sessions = new SessionManager(kv, KEY);
-    clientSession = await sessions.createClientSession(
-      ADMIN_TOKEN,
-      { id: 0, login: 'ACME', name: 'ACME', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-    );
+    clientSession = await liveClientSession(kv, sessions, ADMIN_TOKEN);
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {

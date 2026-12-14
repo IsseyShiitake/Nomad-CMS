@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../env';
-import { SessionManager } from '../services/auth';
+import { ClientStore, SessionManager } from '../services/auth';
 import { handleApiRequest } from './index';
 import type { RouteContext } from './index';
 import { previewRoutes } from './preview';
@@ -231,5 +231,115 @@ describe('preview route', () => {
     );
     expect(response.status).toBe(200);
     expect(response.headers.get('X-Frame-Options')).toBeNull();
+  });
+});
+
+describe('preview route client-session re-check (audit 2026-12-14, D3)', () => {
+  let ctx: RouteContext;
+  let kv: KVNamespace;
+  let clientSession: string;
+  const UPSTREAM = 'https://octocat.github.io/site/';
+
+  /** Upstream site response (local twin of the first describe's helper). */
+  function upstreamResponse(body: string, status: number, contentType: string): Response {
+    return new Response(body, {
+      status,
+      headers: { 'Content-Type': contentType },
+    });
+  }
+
+  beforeEach(async () => {
+    ({ kv } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    const store = new ClientStore(kv, KEY);
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: 'hash',
+      salt: 'salt',
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+    clientSession = await sessions.createClientSession(
+      'ghp_admin',
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      'acme-corp',
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => upstreamResponse(SITE_HTML, 200, 'text/html')),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function clientPreviewRequest(): Request {
+    return new Request(`http://localhost/api/preview?url=${encodeURIComponent(UPSTREAM)}`, {
+      headers: { Cookie: `__Host-cms_session=${clientSession}` },
+    });
+  }
+
+  it('rejects a revoked access session with 401', async () => {
+    const store = new ClientStore(kv, KEY);
+    await store.update('acme-corp', { revoked: true });
+    const response = await previewRoutes.handle('', clientPreviewRequest(), ctx);
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a deleted access session with 401', async () => {
+    const store = new ClientStore(kv, KEY);
+    await store.delete('acme-corp');
+    const response = await previewRoutes.handle('', clientPreviewRequest(), ctx);
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a legacy client session without clientId with 401', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const legacy = await sessions.createClientSession(
+      'ghp_admin',
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      undefined,
+    );
+    const response = await previewRoutes.handle(
+      '',
+      new Request(`http://localhost/api/preview?url=${encodeURIComponent(UPSTREAM)}`, {
+        headers: { Cookie: `__Host-cms_session=${legacy}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('still serves an admin session unchanged', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const admin = await sessions.createSession('ghp_preview-token', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const response = await previewRoutes.handle(
+      '',
+      new Request(`http://localhost/api/preview?url=${encodeURIComponent(UPSTREAM)}`, {
+        headers: { Cookie: `__Host-cms_session=${admin}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
   });
 });

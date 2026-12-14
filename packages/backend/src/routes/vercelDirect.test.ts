@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Env } from '../env';
-import { SessionManager } from '../services/auth';
+import { ClientStore, SessionManager } from '../services/auth';
 import { ConnectionStore } from '../services/deploy';
 import { repositoryRoutes } from './repositories';
 import type { RouteContext } from './index';
@@ -81,6 +81,42 @@ const TREE = [
   { name: 'assets', type: 'directory', children: [{ name: 'style.css', type: 'file', uid: 'uid-4' }] },
 ];
 
+
+/**
+ * Creates a LIVE client access record and a session bound to it (audit
+ * 2026-12-14, D3: legacy sessions without a clientId are signed out now,
+ * so tests exercising client behavior need a real access).
+ */
+async function liveClientSession(
+  kv: KVNamespace,
+  sessions: SessionManager,
+  token: string,
+): Promise<string> {
+  const store = new ClientStore(kv, KEY);
+  await store.create({
+    clientId: 'acme-corp',
+    label: 'ACME Corp',
+    repo: { owner: 'octocat', repo: 'site' },
+    createdBy: 'octocat',
+    passwordHash: 'hash',
+    salt: 'salt',
+    githubToken: await store.encryptGitHubToken(token),
+    createdAt: '2026-12-14T00:00:00Z',
+    lastUsedAt: null,
+    revoked: false,
+    failedAttempts: 0,
+    lockedUntil: null,
+  });
+  return sessions.createClientSession(
+    token,
+    { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+    { owner: 'octocat', repo: 'site' },
+    'octocat',
+    null,
+    'acme-corp',
+  );
+}
+
 describe('vercel-direct repository fallback', () => {
   let ctx: RouteContext;
   let adminSession: string;
@@ -112,11 +148,7 @@ describe('vercel-direct repository fallback', () => {
       name: 'Octocat',
       avatarUrl: null,
     });
-    clientSession = await sessions.createClientSession(
-      'ghp_client',
-      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-    );
+    clientSession = await liveClientSession(kv, sessions, 'ghp_client');
     await connectVercel(kv);
     fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);

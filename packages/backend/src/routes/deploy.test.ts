@@ -84,6 +84,42 @@ const GITHUB_REPO_BODY = JSON.stringify({
   owner: { login: 'octocat', avatar_url: null },
 });
 
+
+/**
+ * Creates a LIVE client access record and a session bound to it (audit
+ * 2026-12-14, D3: legacy sessions without a clientId are now signed out,
+ * so tests exercising client behavior need a real access).
+ */
+async function createLiveClientAccess(
+  kv: KVNamespace,
+  sessions: SessionManager,
+  ownerLogin: string | null = 'octocat',
+): Promise<string> {
+  const store = new ClientStore(kv, KEY);
+  await store.create({
+    clientId: 'acme-corp',
+    label: 'ACME Corp',
+    repo: { owner: 'octocat', repo: 'site' },
+    createdBy: 'octocat',
+    passwordHash: 'hash',
+    salt: 'salt',
+    githubToken: await store.encryptGitHubToken('ghp_client'),
+    createdAt: '2026-12-14T00:00:00Z',
+    lastUsedAt: null,
+    revoked: false,
+    failedAttempts: 0,
+    lockedUntil: null,
+  });
+  return sessions.createClientSession(
+    'ghp_client',
+    { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+    { owner: 'octocat', repo: 'site' },
+    ownerLogin,
+    null,
+    'acme-corp',
+  );
+}
+
 describe('deploy routes', () => {
   let ctx: RouteContext;
   let adminSession: string;
@@ -100,11 +136,7 @@ describe('deploy routes', () => {
       name: 'Octocat',
       avatarUrl: null,
     });
-    clientSession = await sessions.createClientSession(
-      'ghp_client',
-      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-    );
+    clientSession = await createLiveClientAccess(kv, sessions);
     fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
   });
@@ -251,12 +283,7 @@ describe('deploy routes', () => {
     // A client session carrying the admin's login (createdBy) reads links
     // for its locked repo through that admin's connections.
     const sessions = new SessionManager(ctx.env.SESSION_KV, KEY);
-    const ownedClientSession = await sessions.createClientSession(
-      'ghp_client',
-      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-      'octocat',
-    );
+    const ownedClientSession = await createLiveClientAccess(ctx.env.SESSION_KV, sessions);
     const response = await deployRoutes.handle(
       '/links/octocat/site',
       request('/links/octocat/site', ownedClientSession),
@@ -440,11 +467,19 @@ describe('deploy routes', () => {
       ctx,
     );
 
-    // Client reads links of its locked repo → legacy client sessions
-    // (no connectionOwner) short-circuit to an empty list.
+    // Client reads links of its locked repo → a client session with no
+    // connectionOwner (created before the field existed) short-circuits to
+    // an empty list. The session still carries its access id (D3: a
+    // clientId-less session would be signed out before reaching here).
+    const sessionKv = (ctx.env as { SESSION_KV: KVNamespace }).SESSION_KV;
+    const plainSession = await createLiveClientAccess(
+      sessionKv,
+      new SessionManager(sessionKv, KEY),
+      null,
+    );
     const links = await deployRoutes.handle(
       '/links/octocat/site',
-      request('/links/octocat/site', clientSession),
+      request('/links/octocat/site', plainSession),
       ctx,
     );
     expect(links.status).toBe(200);
