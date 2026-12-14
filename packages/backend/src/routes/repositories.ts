@@ -31,6 +31,7 @@ import {
   CMS_PLACEHOLDER_IMAGE_SRC,
   MAX_IMAGE_BYTES,
   MAX_PAGE_BYTES,
+  safeListingPath,
   safePagePath,
   safeAssetPath,
   sanitizeImageFileName,
@@ -520,7 +521,23 @@ export const repositoryRoutes = {
       const [owner, repo] = segments;
       const locked = ensureRepo(repoLock, decodeSegment(owner), decodeSegment(repo));
       if (locked) return locked;
-      const contentPath = segments.slice(3).map(decodeSegment).join('/');
+      // The listing path comes from the URL and reaches the GitHub API
+      // URL: validate the DECODED remainder (including empty segments the
+      // router's segment filter would otherwise swallow — a trailing slash,
+      // `a//b`) so no dot-segment can escape the repository
+      // (audit 2026-12-14, B1). The raw tail is rebuilt from the route path
+      // itself: splitPath filters empties, which would hide them here.
+      const contentPath = path
+        .split('/')
+        .slice(4)
+        .map(decodeSegment)
+        .join('/');
+      if (contentPath !== '') {
+        const safeContentPath = safeListingPath(contentPath);
+        if (!safeContentPath) {
+          return jsonError('invalid_path', 'Path not found', 404);
+        }
+      }
       // Virtual Vercel-direct repository: contents come from the deployment.
       try {
         const resolved = await direct(decodeSegment(owner), decodeSegment(repo));

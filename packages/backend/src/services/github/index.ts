@@ -14,6 +14,7 @@ import {
   RateLimitError,
   TreeTruncatedError,
   GitHubError,
+  UnsafePathError,
   gitBlobSha,
   isValidOwnerRepo,
 } from './client';
@@ -24,6 +25,7 @@ export {
   RateLimitError,
   TreeTruncatedError,
   GitHubError,
+  UnsafePathError,
   gitBlobSha,
   isValidOwnerRepo,
 };
@@ -49,6 +51,12 @@ export function mapGitHubError(
   fallback: ErrorFallback,
   sessionKind?: SessionKind,
 ): Response {
+  // Defense in depth (B1): an unsafe repository path rejected by the
+  // client itself means a route missed its own validation — 400, never a
+  // GitHub call.
+  if (error instanceof UnsafePathError) {
+    return jsonError('invalid_path', 'Invalid repository path', 400);
+  }
   if (error instanceof RateLimitError) {
     return jsonError(
       'rate_limited',

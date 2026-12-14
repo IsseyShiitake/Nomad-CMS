@@ -1212,3 +1212,179 @@ describe('image upload never overwrites a different image (audit 2026-12-14, D4)
     expect(payload.image.path).toBe('images/photo-3.jpg');
   });
 });
+
+describe('contents route path traversal (audit 2026-12-14, B1)', () => {
+  /**
+   * A fetch stub that behaves like a real HTTP client stack: the URL is
+   * parsed with the WHATWG URL parser (which removes dot segments exactly
+   * like fetch does) and routed by the resulting path. The admin's private
+   * repos live at /user/repos — the attack target.
+   */
+  function realisticGithub(seen: string[]) {
+    return vi.fn(async (input: RequestInfo | URL) => {
+      const raw = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      const url = new URL(raw);
+      seen.push(url.href);
+      if (url.pathname === '/user/repos') {
+        return new Response(
+          JSON.stringify([
+            { name: 'secret-private-project', full_name: 'octocat/secret-private-project', private: true, size: 4096 },
+            { name: 'personal-invoices', full_name: 'octocat/personal-invoices', private: true, size: 2048 },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname.startsWith('/repos/octocat/site/contents')) {
+        return new Response(
+          JSON.stringify([{ path: 'index.html', name: 'index.html', type: 'file', size: 1, sha: 'x' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{"message":"unmocked"}', { status: 404 });
+    });
+  }
+
+  async function lockedClientCookie(kv: KVNamespace): Promise<string> {
+    const store = new ClientStore(kv, KEY);
+    await store.create({
+      clientId: 'elisabeth-abcd',
+      label: 'Elisabeth',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: 'x',
+      salt: 'y',
+      githubToken: await store.encryptGitHubToken(ADMIN_TOKEN),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+    const sessions = new SessionManager(kv, KEY);
+    return sessions.createClientSession(
+      ADMIN_TOKEN,
+      { id: 0, login: 'Elisabeth', name: 'Elisabeth', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      'fr',
+      'elisabeth-abcd',
+      null,
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('B1 inverted: dot-segment traversal answers 404 invalid_path and never leaves the repository', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const cookie = await lockedClientCookie(kv);
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', realisticGithub(seen));
+
+    const attack = '/api/repositories/octocat/site/contents/%2E%2E/%2E%2E/%2E%2E/%2E%2E/user/repos';
+    const response = await repositoryRoutes.handle(
+      attack.replace('/api/repositories', ''),
+      new Request(`http://localhost${attack}`, {
+        headers: { Cookie: `__Host-cms_session=${cookie}` },
+      }),
+      ctx,
+    );
+
+    expect(response.status).toBe(404);
+    const body = await errorBody(response);
+    expect(body.error?.code).toBe('invalid_path');
+    // Nothing reached GitHub at all, and no URL outside the repository was
+    // ever requested.
+    expect(seen.every((href) => href.startsWith('https://api.github.com/repos/octocat/site/'))).toBe(true);
+    expect(seen.some((href) => href.includes('/user/repos'))).toBe(false);
+    const text = await new Response(JSON.stringify(body)).text();
+    expect(text).not.toContain('secret-private-project');
+  });
+
+  it('B1 variant sweep: every traversal shape is rejected', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const cookie = await lockedClientCookie(kv);
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', realisticGithub(seen));
+
+    const variants = [
+      '/api/repositories/octocat/site/contents/..',
+      '/api/repositories/octocat/site/contents/%2E%2E',
+      '/api/repositories/octocat/site/contents/a/%2E%2E/%2E%2E/b',
+      '/api/repositories/octocat/site/contents/..%2F..',
+      '/api/repositories/octocat/site/contents/%5C..',
+      '/api/repositories/octocat/site/contents/a%2F%2Fb',
+      '/api/repositories/octocat/site/contents/docs/',
+      '/api/repositories/octocat/site/contents/%00',
+    ];
+    for (const attack of variants) {
+      const response = await repositoryRoutes.handle(
+        attack.replace('/api/repositories', ''),
+        new Request(`http://localhost${attack}`, {
+          headers: { Cookie: `__Host-cms_session=${cookie}` },
+        }),
+        ctx,
+      );
+      expect(response.status, attack).toBe(404);
+      const body = await errorBody(response);
+      expect(body.error?.code, attack).toBe('invalid_path');
+    }
+    expect(seen.some((href) => !href.startsWith('https://api.github.com/repos/octocat/site/'))).toBe(false);
+  });
+
+  it('B1 double-encoded %252E%252E names a literal file and reaches GitHub re-encoded', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const cookie = await lockedClientCookie(kv);
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', realisticGithub(seen));
+
+    const attack = '/api/repositories/octocat/site/contents/%252E%252E';
+    const response = await repositoryRoutes.handle(
+      '/octocat/site/contents/%252E%252E',
+      new Request(`http://localhost${attack}`, {
+        headers: { Cookie: `__Host-cms_session=${cookie}` },
+      }),
+      ctx,
+    );
+
+    expect(response.status).toBe(200);
+    const sent = seen.at(-1)!;
+    expect(sent).toContain('/contents/%252E%252E');
+    expect(sent).not.toContain('..');
+  });
+
+  it('controls: raw and pages reject the same input; a normal listing answers 200', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const cookie = await lockedClientCookie(kv);
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', realisticGithub(seen));
+
+    for (const attack of [
+      '/api/repositories/octocat/site/raw/%2E%2E/%2E%2E/user/repos',
+      '/api/repositories/octocat/site/pages/%2E%2E/%2E%2E/user/repos',
+    ]) {
+      const response = await repositoryRoutes.handle(
+        attack.replace('/api/repositories', ''),
+        new Request(`http://localhost${attack}`, {
+          headers: { Cookie: `__Host-cms_session=${cookie}` },
+        }),
+        ctx,
+      );
+      expect(response.status, attack).toBe(404);
+    }
+
+    const ok = await repositoryRoutes.handle(
+      '/octocat/site/contents/docs',
+      new Request('http://localhost/api/repositories/octocat/site/contents/docs', {
+        headers: { Cookie: `__Host-cms_session=${cookie}` },
+      }),
+      ctx,
+    );
+    expect(ok.status).toBe(200);
+  });
+});

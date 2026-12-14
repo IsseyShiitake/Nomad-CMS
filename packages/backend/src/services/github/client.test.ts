@@ -8,7 +8,7 @@
  * page and a subsequent save would commit the blank over the real file.
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { GitHubClient, gitBlobSha } from './client';
+import { GitHubClient, gitBlobSha, UnsafePathError } from './client';
 
 describe('GitHubClient.readFile large-file fallback', () => {
   let fetchSpy: Mock;
@@ -407,5 +407,65 @@ describe('gitBlobSha (audit 2026-12-14, D4)', () => {
     expect(await gitBlobSha(new TextEncoder().encode('what is up, doc?'))).toBe(
       'bd9dbf5aae1a3862dd1526723246b20206e5fc37',
     );
+  });
+});
+
+describe('GitHubClient rejects unsafe paths before any fetch (audit 2026-12-14, B1)', () => {
+  const METHODS = [
+    (client: GitHubClient) => client.listContents('o', 'r', '../../user/repos'),
+    (client: GitHubClient) => client.readFile('o', 'r', '../user'),
+    (client: GitHubClient) => client.readRawFile('o', 'r', 'a/../../b'),
+    (client: GitHubClient) => client.writeFile('o', 'r', '..', 'content', null, 'msg'),
+    (client: GitHubClient) => client.uploadImage('o', 'r', 'images/../../x.png', new Uint8Array(1), 'image/png', 'msg'),
+  ] as const;
+
+  it('rejects every path-taking method without calling fetch', async () => {
+    const fetchSpy: Mock = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const client = new GitHubClient('ghp_test');
+      for (const call of METHODS) {
+        await expect(call(client)).rejects.toThrow(UnsafePathError);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('accepts ordinary paths (no false positives on the same methods)', async () => {
+    // Call order: listContents (array), readFile (object), then two PUTs.
+    let call = 0;
+    const fetchSpy: Mock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      call += 1;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        return new Response(
+          JSON.stringify({ content: { path: 'x', name: 'x', size: 1, sha: 's' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call === 1) {
+        return new Response(
+          JSON.stringify([{ path: 'a.html', name: 'a.html', type: 'file', size: 1, sha: 's' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ name: 'x', path: 'x', sha: 's', size: 1, encoding: 'base64', content: 'eA==', type: 'file' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const client = new GitHubClient('ghp_test');
+      await client.listContents('o', 'r', 'docs/sub');
+      await client.readFile('o', 'r', 'docs/index.html');
+      await client.writeFile('o', 'r', 'blog/2026/post.html', 'x', null, 'msg');
+      await client.uploadImage('o', 'r', 'images/photo-2.jpg', new Uint8Array(1), 'image/png', 'msg');
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
