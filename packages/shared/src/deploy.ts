@@ -124,6 +124,40 @@ export interface PublishResult {
   state: DeployState;
 }
 
+/** A per-platform failure from a publish attempt. */
+export interface PublishFailure {
+  /** The platform that failed ('deploy' marks the publish step itself). */
+  platform: string;
+  /** Mapped error message (no secrets). */
+  error: string;
+}
+
+/** One deployment a CMS publish started (the stored run-record entry). */
+export interface PublishRunDeployment {
+  platform: DeployPlatform;
+  projectName: string;
+  deploymentId: string;
+}
+
+/** What a publish started, stored per owner/repo with a short TTL. */
+export interface PublishRunRecord {
+  /** ISO timestamp when the publish started. */
+  startedAt: string;
+  /** The deployments this publish actually started, by id. */
+  deployments: PublishRunDeployment[];
+  /** Trigger-time failures (platforms that did not publish). */
+  failures: PublishFailure[];
+}
+
+/** A publish run with live per-deployment states, as the run route answers. */
+export interface PublishRun {
+  startedAt: string;
+  /** Live states of the recorded deployments, fetched by id. */
+  deployments: Array<PublishRunDeployment & { state: DeployState; url: string | null }>;
+  /** Trigger-time failures from the stored record. */
+  failures: PublishFailure[];
+}
+
 /** A file entry inside a Vercel direct-upload project's latest deployment. */
 export interface DirectFileEntry {
   /** Path relative to the project root. */

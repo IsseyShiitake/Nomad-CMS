@@ -282,3 +282,60 @@ describe('VercelClient', () => {
     });
   });
 });
+
+describe('VercelClient.getDeployment (audit 2026-12-14)', () => {
+  let client: VercelClient;
+  let fetchSpy: Mock;
+
+  beforeEach(() => {
+    client = new VercelClient(TOKEN, TEAM);
+    fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('fetches one deployment by id, team-scoped, and maps readyState like the listing does', async () => {
+    fetchSpy.mockResolvedValue(
+      json({
+        id: 'dpl_9',
+        url: 'site.vercel.app',
+        readyState: 'READY',
+        target: 'production',
+        createdAt: 1754134400000,
+        meta: { githubCommitMessage: 'CMS: publish octocat/site' },
+      }),
+    );
+
+    const summary = await client.getDeployment('dpl_9');
+
+    // By id — never a project listing.
+    expect(String(fetchSpy.mock.calls[0]![0])).toBe(
+      `https://api.vercel.com/v13/deployments/dpl_9?teamId=${TEAM}`,
+    );
+    expect(summary).toEqual({
+      id: 'dpl_9',
+      state: 'success',
+      url: 'https://site.vercel.app',
+      message: 'CMS: publish octocat/site',
+      createdAt: '2025-08-02T11:33:20.000Z',
+    });
+  });
+
+  it('maps in-flight and failed by-id deployments like the listing mapper', async () => {
+    for (const [readyState, expected] of [
+      ['BUILDING', 'building'],
+      ['QUEUED', 'queued'],
+      ['ERROR', 'error'],
+      ['CANCELED', 'canceled'],
+    ] as const) {
+      fetchSpy.mockResolvedValue(
+        json({ id: 'dpl_9', url: null, readyState, target: 'production', createdAt: 1 }),
+      );
+      const summary = await client.getDeployment('dpl_9');
+      expect(summary.state).toBe(expected);
+    }
+  });
+});

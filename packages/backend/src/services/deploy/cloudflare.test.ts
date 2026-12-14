@@ -36,6 +36,19 @@ function cfProject(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
+/** Minimal Cloudflare Pages deployment fixture (by-id shape). */
+function cfDeployment(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'dep-9',
+    url: 'https://site-abc.pages.dev',
+    created_on: '2026-08-05T00:00:00Z',
+    commit_message: 'CMS: publish octocat/site',
+    latest_stage: { name: 'deploy', status: 'success' },
+    environment: 'production',
+    ...overrides,
+  };
+}
+
 /** Builds a Cloudflare envelope response. */
 function envelope(result: unknown, success = true): Response {
   return new Response(JSON.stringify({ success, result }), {
@@ -204,5 +217,50 @@ describe('CloudflarePagesClient', () => {
     fetchSpy.mockResolvedValue(envelope([], false));
 
     await expect(client.listProjects()).rejects.toThrow('Cloudflare API reported failure');
+  });
+});
+
+describe('CloudflarePagesClient.getDeployment (audit 2026-12-14)', () => {
+  let client: CloudflarePagesClient;
+  let fetchSpy: Mock;
+
+  beforeEach(() => {
+    client = new CloudflarePagesClient(TOKEN, ACCOUNT);
+    fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('fetches one deployment by id and maps stages exactly as the listing does', async () => {
+    fetchSpy.mockResolvedValue(
+      envelope(
+        cfDeployment({
+          latest_stage: { name: 'deploy', status: 'active' },
+        }),
+      ),
+    );
+
+    const summary = await client.getDeployment('site', 'dep-9');
+
+    // By id, under the account-scoped project path — never a project listing.
+    expect(String(fetchSpy.mock.calls[0]![0])).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/pages/projects/site/deployments/dep-9`,
+    );
+    expect(summary.state).toBe('building');
+  });
+
+  it('maps success, failure, and canceled by-id deployments like the listing mapper', async () => {
+    for (const [stage, expected] of [
+      [{ name: 'deploy', status: 'success' }, 'success'],
+      [{ name: 'build', status: 'failure' }, 'error'],
+      [{ name: 'deploy', status: 'canceled' }, 'canceled'],
+    ] as const) {
+      fetchSpy.mockResolvedValue(envelope(cfDeployment({ latest_stage: stage })));
+      const summary = await client.getDeployment('site', 'dep-9');
+      expect(summary.state).toBe(expected);
+    }
   });
 });

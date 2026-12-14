@@ -14,6 +14,7 @@ import { ConnectionStore } from './connections';
 import { runWithConnection } from './refresh';
 import { PlatformError } from './http';
 import { GitHubClient } from '../github';
+import { publishRunKey, recordPublishRun } from './run';
 
 /** Everything a production deploy needs; callers supply their own session context. */
 export interface ProductionDeployContext {
@@ -57,7 +58,12 @@ async function resolveLinks(
         (cloudflare ?? vercel!).listProjects(),
       );
       for (const project of projects) {
-        if (project.repo === `${ctx.owner}/${ctx.repo}`) {
+        // GitHub logins and repo names are case-insensitive; the platform
+        // may store either side in any case (audit 2026-12-14).
+        if (
+          project.repo !== null &&
+          project.repo.toLowerCase() === `${ctx.owner}/${ctx.repo}`.toLowerCase()
+        ) {
           links.push({ platform, projectName: project.name });
         }
       }
@@ -80,6 +86,7 @@ export async function triggerProductionDeploy(
   ctx: ProductionDeployContext,
 ): Promise<ProductionDeployOutcome> {
   const store = new ConnectionStore(ctx.env.SESSION_KV, await resolveEncryptionKey(ctx.env));
+  const startedAt = new Date().toISOString();
   const { links } = await resolveLinks(ctx, store);
 
   // Vercel deploys from a Git ref: use the repository's real default branch
@@ -127,6 +134,23 @@ export async function triggerProductionDeploy(
       });
     }
   }
+
+  // Record exactly what this publish started — the deployment ids the
+  // platforms returned — so the run route can report THESE deployments'
+  // live states (audit 2026-12-14). One write per publish; the publish
+  // itself already succeeded, so a failed record write must not fail it —
+  // the frontend then simply polls until its timeout.
+  await recordPublishRun(ctx.env, publishRunKey(ctx.connectionOwner, ctx.owner, ctx.repo), {
+    startedAt,
+    deployments: deployments.map(({ platform, projectName, deploymentId }) => ({
+      platform,
+      projectName,
+      deploymentId,
+    })),
+    failures,
+  }).catch(() => {
+    console.warn('Publish-run record write failed');
+  });
 
   return { linked: links.length > 0, deployments, failures };
 }

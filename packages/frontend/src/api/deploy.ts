@@ -5,6 +5,7 @@ import type {
   DeployPlatform,
   DeployProject,
   PublishResult,
+  PublishRun,
 } from '@cms/shared';
 
 /**
@@ -76,13 +77,10 @@ export async function publishRepository(
   );
 }
 
-/** Fetches the latest deployment state for every linked project. */
-export async function getDeployStatus(
-  owner: string,
-  repo: string,
-): Promise<Array<{ platform: DeployPlatform; projectName: string; latest: DeployLink['latest'] }>> {
-  return apiRequest<Array<{ platform: DeployPlatform; projectName: string; latest: DeployLink['latest'] }>>(
-    `/api/deploy/links/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/status`,
+/** The recorded publish run with live deployment states, or null when absent. */
+export async function getDeployRun(owner: string, repo: string): Promise<PublishRun | null> {
+  return apiRequest<PublishRun | null>(
+    `/api/deploy/links/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/run`,
     {},
   );
 }

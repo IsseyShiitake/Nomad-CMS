@@ -5,10 +5,15 @@ import type { ImageAsset } from '@cms/shared';
 import { encodePath } from '@cms/shared';
 import type { EditOperation, EditableElement, InsertableTag, ScanMode } from '@/services/htmlParser';
 import { DomHtmlParser } from '@/services/htmlParser';
-import { ApiClientError, getDeployLinks, publishRepository } from '@/api';
+import { ApiClientError, getDeployLinks, getDeployRun, publishRepository } from '@/api';
 import { config } from '@/config';
 import { fmt, useI18n } from '@/i18n';
 import { useAuth } from '@/services/auth';
+import {
+  PUBLISH_POLL_INTERVAL_MS,
+  PUBLISH_POLL_TIMEOUT_MS,
+  SETTLED_DEPLOY_STATES,
+} from '@/services/publish';
 import { buildSrcDoc } from '@/services/preview';
 import { InMemoryEditorController } from '@/services/editorState';
 import { ApiImageManager } from '@/services/images';
@@ -109,8 +114,20 @@ export function EditorView({
 
   // Auto-publish: after a successful save, trigger production deployments on
   // every platform linked to the repository (admin sessions only; the panel
-  // on the pages list offers a manual button for everything else).
+  // on the pages list offers a manual button for everything else). The note
+  // tracks the run the trigger started (audit 2026-12-14): "Live at …" is
+  // printed only when THOSE deployments succeed — the old code showed the
+  // linked project's address as live as soon as the trigger was accepted,
+  // which is the previous build while the new one is queued.
   const [publishNote, setPublishNote] = useState<string | null>(null);
+  /** False once the editor unmounted — stops the run-polling note updates. */
+  const publishAliveRef = useRef(true);
+  useEffect(() => {
+    publishAliveRef.current = true;
+    return () => {
+      publishAliveRef.current = false;
+    };
+  }, []);
   const autoPublish = useCallback(async () => {
     if (!isAdmin) return;
     setPublishNote(m.deploy.autoPublished);
@@ -121,16 +138,48 @@ export function EditorView({
         return;
       }
       const outcome = await publishRepository(owner, repo);
-      const live = links.find((l) => l.url);
-      setPublishNote(
-        outcome.deployments.length > 0 && live?.url
-          ? fmt(m.deploy.liveAt, { url: live.url })
-          : m.deploy.publishing,
-      );
+      if (outcome.deployments.length === 0) {
+        // Nothing started (all platforms failed to trigger): the failures
+        // live on the pages-list panel.
+        setPublishNote(m.deploy.autoPublishIncomplete);
+        return;
+      }
+      setPublishNote(m.deploy.publishing);
+      const startedAt = Date.now();
+      for (;;) {
+        if (!publishAliveRef.current) return;
+        if (Date.now() - startedAt > PUBLISH_POLL_TIMEOUT_MS) {
+          setPublishNote(m.deploy.autoPublishIncomplete);
+          return;
+        }
+        let run = null;
+        try {
+          run = await getDeployRun(owner, repo);
+        } catch {
+          // Transient polling failure: keep watching.
+        }
+        if (run) {
+          const unsettled = run.deployments.filter(
+            (deployment) => !SETTLED_DEPLOY_STATES.includes(deployment.state),
+          );
+          if (unsettled.length === 0) {
+            const live =
+              run.deployments.find((deployment) => deployment.state === 'success') ?? null;
+            if (live?.url) {
+              setPublishNote(fmt(m.deploy.liveAt, { url: live.url }));
+            } else {
+              setPublishNote(m.deploy.autoPublishIncomplete);
+            }
+            return;
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, PUBLISH_POLL_INTERVAL_MS));
+      }
     } catch {
       // Publishing is best-effort after a commit; the pages-list panel
-      // surfaces full state. Never block the editor on it.
-      setPublishNote(null);
+      // surfaces full state. Never block the editor on it — but say that
+      // it did not finish rather than staying silent.
+      setPublishNote(m.deploy.autoPublishIncomplete);
     }
   }, [isAdmin, owner, repo, m]);
 

@@ -17,8 +17,10 @@ const KEY = 'oDUtY2LrlmkJi0/WHDoEwY9ZfUOFYaFV9qE3QBFLZ7Q=';
 /** Minimal in-memory KVNamespace mock. */
 function mockKv() {
   const store = new Map<string, string>();
+  const puts: string[] = [];
   const kv = {
     put: async (key: string, value: string) => {
+      puts.push(key);
       store.set(key, value);
     },
     get: async (key: string) => store.get(key) ?? null,
@@ -26,7 +28,7 @@ function mockKv() {
       store.delete(key);
     },
   } as unknown as KVNamespace;
-  return { kv, store };
+  return { kv, store, puts };
 }
 
 function makeEnv(kv: KVNamespace): Env {
@@ -125,9 +127,15 @@ describe('deploy routes', () => {
   let adminSession: string;
   let clientSession: string;
   let fetchSpy: Mock;
+  /** The test's KV store — run-record assertions read it directly. */
+  let kvStore: Map<string, string>;
+  /** Every KV put key, in order — "exactly one write" assertions. */
+  let kvPuts: string[];
 
   beforeEach(async () => {
-    const { kv } = mockKv();
+    const { kv, store, puts } = mockKv();
+    kvStore = store;
+    kvPuts = puts;
     ctx = { env: makeEnv(kv) };
     const sessions = new SessionManager(kv, KEY);
     adminSession = await sessions.createSession('ghp_admin', {
@@ -535,6 +543,237 @@ describe('deploy routes', () => {
     const list = await deployRoutes.handle('/connections', request('/connections', adminSession), ctx);
     const connections = await data<unknown[]>(list);
     expect(connections).toEqual([]);
+  });
+
+  describe('publish-run tracking (audit 2026-12-14)', () => {
+    /** Cloudflare project list with TWO linked projects (site, blog). */
+    const CF_TWO_PROJECTS = JSON.stringify({
+      success: true,
+      result: [
+        {
+          id: 'p1',
+          name: 'site',
+          subdomain: 'site-abc',
+          domains: [],
+          created_on: '2026-08-01T00:00:00Z',
+          canonical_deployment: null,
+          source: {
+            type: 'github',
+            config: { owner: 'octocat', repo_name: 'site', production_branch: 'main' },
+          },
+        },
+        {
+          id: 'p2',
+          name: 'blog',
+          subdomain: 'blog-abc',
+          domains: [],
+          created_on: '2026-08-01T00:00:00Z',
+          canonical_deployment: null,
+          source: {
+            type: 'github',
+            config: { owner: 'octocat', repo_name: 'site', production_branch: 'main' },
+          },
+        },
+      ],
+    });
+
+    /** Connects Cloudflare and publishes once; returns the publish response. */
+    async function connectAndPublish(projectBody = CF_BODY): Promise<Response> {
+      fetchSpy.mockResolvedValue(new Response(projectBody, { status: 200 }));
+      await deployRoutes.handle(
+        '/connections/cloudflare',
+        request('/connections/cloudflare', adminSession, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: 'cf-secret', accountId: 'acc-1' }),
+        }),
+        ctx,
+      );
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce(new Response(projectBody, { status: 200 }))
+        .mockResolvedValueOnce(new Response(GITHUB_REPO_BODY, { status: 200 }))
+        .mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              success: true,
+              result: {
+                id: 'dep-1',
+                url: null,
+                created_on: '2026-08-05T00:00:00Z',
+                commit_message: null,
+                latest_stage: { name: 'queued', status: 'active' },
+                environment: 'production',
+              },
+            }),
+            { status: 200 },
+          ),
+        );
+      return deployRoutes.handle(
+        '/links/octocat/site/publish',
+        request('/links/octocat/site/publish', adminSession, { method: 'POST' }),
+        ctx,
+      );
+    }
+
+    it('records exactly one run with the returned deployment ids after a publish', async () => {
+      const response = await connectAndPublish();
+      expect(response.status).toBe(200);
+
+      const runKey = 'publish-run:octocat:octocat:site';
+      expect(kvPuts.filter((key) => key === runKey)).toHaveLength(1);
+      const record = JSON.parse(kvStore.get(runKey)!) as {
+        startedAt: string;
+        deployments: Array<{ platform: string; projectName: string; deploymentId: string }>;
+        failures: unknown[];
+      };
+      expect(record.deployments).toEqual([
+        { platform: 'cloudflare', projectName: 'site', deploymentId: 'dep-1' },
+      ]);
+      expect(record.failures).toEqual([]);
+      expect(typeof record.startedAt).toBe('string');
+    });
+
+    it('answers the run with by-id states and never a project listing', async () => {
+      const publish = await connectAndPublish();
+      expect(publish.status).toBe(200);
+
+      fetchSpy.mockReset();
+      fetchSpy.mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: true,
+            result: {
+              id: 'dep-1',
+              url: 'site-abc.pages.dev',
+              created_on: '2026-08-05T00:00:00Z',
+              commit_message: 'CMS: publish octocat/site',
+              latest_stage: { name: 'deploy', status: 'active' },
+              environment: 'production',
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+      const response = await deployRoutes.handle(
+        '/links/octocat/site/run',
+        request('/links/octocat/site/run', adminSession),
+        ctx,
+      );
+      expect(response.status).toBe(200);
+      const run = await data<{
+        startedAt: string;
+        deployments: Array<{ platform: string; deploymentId: string; state: string; url: string | null }>;
+        failures: unknown[];
+      }>(response);
+      expect(run.deployments).toEqual([
+        {
+          platform: 'cloudflare',
+          projectName: 'site',
+          deploymentId: 'dep-1',
+          state: 'building',
+          url: 'https://site-abc.pages.dev',
+        },
+      ]);
+      // Only the by-id fetch happened — no project listing rebuilds the world.
+      const urls = fetchSpy.mock.calls.map((call) => String(call[0]));
+      expect(urls).toEqual([
+        'https://api.cloudflare.com/client/v4/accounts/acc-1/pages/projects/site/deployments/dep-1',
+      ]);
+    });
+
+    it('answers null when no run was recorded', async () => {
+      const response = await deployRoutes.handle(
+        '/links/octocat/site/run',
+        request('/links/octocat/site/run', adminSession),
+        ctx,
+      );
+      expect(response.status).toBe(200);
+      expect(await data<null>(response)).toBeNull();
+    });
+
+    it('maps a platform 401 to platform_token_invalid and marks the token invalid once', async () => {
+      const publish = await connectAndPublish(CF_TWO_PROJECTS);
+      expect(publish.status).toBe(200);
+      const before = kvPuts.filter((key) => key === 'deploy:octocat:cloudflare').length;
+
+      fetchSpy.mockReset();
+      fetchSpy.mockResolvedValue(new Response('unauthorized', { status: 401 }));
+      const response = await deployRoutes.handle(
+        '/links/octocat/site/run',
+        request('/links/octocat/site/run', adminSession),
+        ctx,
+      );
+      expect(response.status).toBe(401);
+      const parsed = (await response.json()) as { error: { code: string } };
+      expect(parsed.error.code).toBe('platform_token_invalid');
+
+      // Both recorded deployments share the platform's connection: the token
+      // is marked invalid by exactly ONE write despite the two fetches.
+      const connectionPuts = kvPuts.filter((key) => key === 'deploy:octocat:cloudflare');
+      expect(connectionPuts).toHaveLength(before + 1);
+      const lastValue = JSON.parse(
+        kvStore.get('deploy:octocat:cloudflare')!,
+      ) as { tokenInvalid: boolean };
+      expect(lastValue.tokenInvalid).toBe(true);
+    });
+
+    it('a client session cannot read another repository\'s run', async () => {
+      const publish = await connectAndPublish();
+      expect(publish.status).toBe(200);
+
+      const response = await deployRoutes.handle(
+        '/links/octocat/other/run',
+        request('/links/octocat/other/run', clientSession),
+        ctx,
+      );
+      expect(response.status).toBe(403);
+    });
+  });
+
+  it('matches repository links case-insensitively (audit 2026-12-14)', async () => {
+    // Connect first — the links route reads the admin's stored connections.
+    fetchSpy.mockResolvedValue(new Response(CF_BODY, { status: 200 }));
+    await deployRoutes.handle(
+      '/connections/cloudflare',
+      request('/connections/cloudflare', adminSession, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'cf-secret', accountId: 'acc-1' }),
+      }),
+      ctx,
+    );
+    // The platform stores the repository as "Octocat/Site"; the request and
+    // the repo lock both compare lower-cased.
+    fetchSpy.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          success: true,
+          result: [
+            {
+              id: 'p1',
+              name: 'site',
+              subdomain: 'site-abc',
+              domains: [],
+              created_on: '2026-08-01T00:00:00Z',
+              canonical_deployment: null,
+              source: {
+                type: 'github',
+                config: { owner: 'Octocat', repo_name: 'Site', production_branch: 'main' },
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    const response = await deployRoutes.handle(
+      '/links/octocat/site',
+      request('/links/octocat/site', adminSession),
+      ctx,
+    );
+    const links = await data<Array<{ platform: string; projectName: string }>>(response);
+    expect(links).toEqual([expect.objectContaining({ platform: 'cloudflare', projectName: 'site' })]);
   });
 });
 

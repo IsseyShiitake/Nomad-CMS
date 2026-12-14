@@ -224,43 +224,123 @@ describe('deploy pipeline end to end', () => {
       { platform: 'cloudflare', projectName: 'site', deploymentId: 'dep-9', state: 'queued' },
     ]);
 
-    // 4. Status: fresh project list reflects the deployment state.
+    // 4. The run: by-id deployment states for what the publish started —
+    // a queued build can never be mistaken for the previous success.
+    fetchSpy.mockReset();
     fetchSpy.mockResolvedValue(
       new Response(
         JSON.stringify({
-          ...CF_PROJECTS,
-          result: [
-            {
-              ...CF_PROJECTS.result[0]!,
-              canonical_deployment: {
-                id: 'dep-9',
-                url: 'https://site.example.com',
-                created_on: '2026-08-05T00:00:00Z',
-                commit_message: 'CMS: publish octocat/site',
-                latest_stage: { name: 'deploy', status: 'active' },
-                environment: 'production',
-              },
-            },
-          ],
+          success: true,
+          result: {
+            id: 'dep-9',
+            url: 'site.example.com',
+            created_on: '2026-08-05T00:00:00Z',
+            commit_message: 'CMS: publish octocat/site',
+            latest_stage: { name: 'deploy', status: 'active' },
+            environment: 'production',
+          },
         }),
         { status: 200 },
       ),
     );
-    const status = await call('/api/deploy/links/octocat/site/status');
-    expect(status.status).toBe(200);
-    const statuses = await data<Array<{ platform: string; latest: { state: string; url: string | null } | null }>>(status);
-    expect(statuses[0]!.latest).toEqual(
-      expect.objectContaining({ state: 'building', url: 'https://site.example.com' }),
+    const run = await call('/api/deploy/links/octocat/site/run');
+    expect(run.status).toBe(200);
+    const runBody = await data<{
+      startedAt: string;
+      deployments: Array<{ deploymentId: string; state: string; url: string | null }>;
+    }>(run);
+    expect(runBody.deployments).toEqual([
+      {
+        platform: 'cloudflare',
+        projectName: 'site',
+        deploymentId: 'dep-9',
+        state: 'building',
+        url: 'https://site.example.com',
+      },
+    ]);
+    // Only the by-id fetch — no project listing.
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]![0])).toBe(
+      'https://api.cloudflare.com/client/v4/accounts/acc-1/pages/projects/site/deployments/dep-9',
     );
 
-    // 5. A client session can read its own status but not publish.
-    fetchSpy.mockResolvedValue(new Response(JSON.stringify(CF_PROJECTS), { status: 200 }));
-    const clientStatus = await call('/api/deploy/links/octocat/site/status', {}, clientSession);
-    expect(clientStatus.status).toBe(200);
+    // 5. A client session can read its own run but not publish.
+    const clientRun = await call('/api/deploy/links/octocat/site/run', {}, clientSession);
+    expect(clientRun.status).toBe(200);
 
     fetchSpy.mockClear();
     const clientPublish = await call('/api/deploy/links/octocat/site/publish', { method: 'POST' }, clientSession);
     expect(clientPublish.status).toBe(403);
+  });
+
+  it('publishes case-insensitively: Octocat/Site is linked for octocat/site', async () => {
+    // Connect Cloudflare (verify + store).
+    fetchSpy.mockResolvedValue(
+      new Response(JSON.stringify(CF_PROJECTS), { status: 200 }),
+    );
+    const connect = await call('/api/deploy/connections/cloudflare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'cf-secret', accountId: 'acc-1' }),
+    });
+    expect(connect.status).toBe(201);
+
+    // The platform stores the repository with mixed case.
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ...CF_PROJECTS,
+            result: [
+              {
+                ...CF_PROJECTS.result[0]!,
+                source: {
+                  type: 'github',
+                  config: { owner: 'Octocat', repo_name: 'Site', production_branch: 'main' },
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 1,
+            name: 'site',
+            full_name: 'octocat/site',
+            default_branch: 'main',
+            private: false,
+            html_url: '',
+            updated_at: '',
+            owner: { login: 'octocat', avatar_url: null },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            result: {
+              id: 'dep-9',
+              url: null,
+              created_on: '2026-08-05T00:00:00Z',
+              commit_message: null,
+              latest_stage: { name: 'queued', status: 'active' },
+              environment: 'production',
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    const publish = await call('/api/deploy/links/octocat/site/publish', { method: 'POST' });
+    expect(publish.status).toBe(200);
+    const outcome = await data<{ deployments: Array<{ platform: string; deploymentId: string }> }>(publish);
+    expect(outcome.deployments).toEqual([
+      { platform: 'cloudflare', projectName: 'site', deploymentId: 'dep-9', state: 'queued' },
+    ]);
   });
 
   it('keeps GitHub flows intact when no platform is connected', async () => {

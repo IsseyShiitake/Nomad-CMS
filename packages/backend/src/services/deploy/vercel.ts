@@ -214,6 +214,20 @@ export class VercelClient {
   }
 
   /**
+   * Fetches one deployment by id (audit 2026-12-14 run tracking).
+   *
+   * GET /v13/deployments/{id} — the exact build a publish started, never a
+   * project listing whose latest deployment is the previous build while the
+   * new one is queued.
+   */
+  async getDeployment(deploymentId: string): Promise<DeploySummary> {
+    const deployment = await this.request<VercelDeployment>(
+      `/v13/deployments/${encodeURIComponent(deploymentId)}`,
+    );
+    return mapDeployment(deployment);
+  }
+
+  /**
    * Lists the file entries of a deployment (the direct-mode file browser).
    *
    * GET /v6/deployments/{id}/files returns a nested tree; this flattens it

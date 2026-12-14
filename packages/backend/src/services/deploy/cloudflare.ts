@@ -173,6 +173,20 @@ export class CloudflarePagesClient {
     return mapDeployment(deployment);
   }
 
+  /**
+   * Fetches one deployment by id (audit 2026-12-14 run tracking).
+   *
+   * GET /accounts/{account_id}/pages/projects/{project_name}/deployments/{deployment_id}
+   * — the exact build a publish started, never a project listing whose
+   * canonical deployment is the previous build while the new one is queued.
+   */
+  async getDeployment(projectName: string, deploymentId: string): Promise<DeploySummary> {
+    const deployment = await this.request<CfDeployment>(
+      `/pages/projects/${encodeURIComponent(projectName)}/deployments/${encodeURIComponent(deploymentId)}`,
+    );
+    return mapDeployment(deployment);
+  }
+
   /** Cheap token/account probe: listing a single project verifies the pair
    * as well as a full listing would (connect-time check only). */
   async verify(): Promise<boolean> {
