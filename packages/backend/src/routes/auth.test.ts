@@ -1223,3 +1223,186 @@ describe('durable revoke and password reset (audit 2026-12-14, B7/B4, D3)', () =
     expect(((await response.json()) as { data: unknown }).data).toBeNull();
   });
 });
+
+describe('KV budget: hashed keys, anonymous reads, cheap logout (audit 2026-12-14, D1/B5)', () => {
+  let kv: KVNamespace;
+  let reads: string[];
+  let deletes: string[];
+  let writes: string[];
+  let ctx: RouteContext;
+
+  /** A KV that records every read, write and delete. */
+  function countingKv(): { kv: KVNamespace; store: Map<string, { value: string }> } {
+    const store = new Map<string, { value: string }>();
+    reads = [];
+    deletes = [];
+    writes = [];
+    const counting = {
+      async put(key: string, value: string) {
+        writes.push(key);
+        store.set(key, { value });
+      },
+      async get(key: string) {
+        reads.push(key);
+        return store.get(key)?.value ?? null;
+      },
+      async delete(key: string) {
+        deletes.push(key);
+        store.delete(key);
+      },
+      async list(options: { prefix?: string }) {
+        reads.push(`list:${options.prefix ?? ''}`);
+        return {
+          keys: [...store.keys()]
+            .filter((key) => !options.prefix || key.startsWith(options.prefix))
+            .map((name) => ({ name })),
+          list_complete: true,
+        };
+      },
+    } as unknown as KVNamespace;
+    return { kv: counting, store };
+  }
+
+  beforeEach(async () => {
+    ({ kv } = countingKv());
+    ctx = { env: makeEnv(kv) };
+    // Each test starts with a cold encryption-key cache (the module-level
+    // cache is per-isolate in production; the seam resets it per test).
+    const { resetEncryptionKeyCache } = await import('../services/auth');
+    resetEncryptionKeyCache();
+  });
+
+  it('logout with a made-up cookie performs no KV delete', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const real = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    // Warm the key cache so the counting below isolates the logout call.
+    await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session', {
+        headers: { Cookie: `__Host-cms_session=${real}` },
+      }),
+      ctx,
+    );
+    reads = [];
+
+    const response = await authRoutes.handle(
+      '/logout',
+      new Request('http://localhost/api/auth/logout', {
+        method: 'POST',
+        headers: { Cookie: '__Host-cms_session=' + 'f'.repeat(64) },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(deletes).toHaveLength(0);
+  });
+
+  it('logout of a live session deletes exactly the hashed key', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const real = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const response = await authRoutes.handle(
+      '/logout',
+      new Request('http://localhost/api/auth/logout', {
+        method: 'POST',
+        headers: { Cookie: `__Host-cms_session=${real}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]).toMatch(/^session:[0-9a-f]{64}$/);
+  });
+
+  it('anonymous GET /session spends no KV read once the key cache is warm', async () => {
+    // Warm the per-isolate cache with one request.
+    await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session'),
+      ctx,
+    );
+    reads = [];
+
+    const anonymous = await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session'),
+      ctx,
+    );
+    expect(anonymous.status).toBe(200);
+    expect(((await anonymous.json()) as { data: unknown }).data).toBeNull();
+    expect(reads).toHaveLength(0);
+  });
+
+  it('GET /api/auth/platform/status spends no KV read once warm', async () => {
+    await authRoutes.handle('/platform/status', new Request('http://localhost/api/auth/platform/status'), ctx);
+    reads = [];
+
+    const status = await authRoutes.handle(
+      '/platform/status',
+      new Request('http://localhost/api/auth/platform/status'),
+      ctx,
+    );
+    expect(status.status).toBe(200);
+    expect(reads).toHaveLength(0);
+  });
+
+  it('with SESSION_ENCRYPTION_KEY set, a second request performs no bootstrap read', async () => {
+    const { kv: kv2, store: raw2 } = countingKv();
+    const env2 = { ...makeEnv(kv2), SESSION_ENCRYPTION_KEY: KEY };
+    const ctx2: RouteContext = { env: env2 };
+
+    const first = await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session'),
+      ctx2,
+    );
+    expect(first.status).toBe(200);
+    const bootstrapReadsFirst = raw2 && reads.filter((key) => key === 'bootstrap:session-key').length;
+    expect(bootstrapReadsFirst).toBe(1);
+
+    reads = [];
+    await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session'),
+      ctx2,
+    );
+    expect(reads.filter((key) => key === 'bootstrap:session-key')).toHaveLength(0);
+  });
+
+  it('the key cache: same namespace + same secret → same key, no further read; a different secret → the other key', async () => {
+    const { resolveEncryptionKey, resetEncryptionKeyCache } = await import('../services/auth');
+
+    // Same namespace and secret twice: one bootstrap read total.
+    const a1 = await resolveEncryptionKey(ctx.env);
+    const readsAfterFirst = reads.filter((key) => key === 'bootstrap:session-key').length;
+    const a2 = await resolveEncryptionKey(ctx.env);
+    expect(a1).toBe(a2);
+    expect(reads.filter((key) => key === 'bootstrap:session-key').length).toBe(readsAfterFirst);
+
+    // A different secret on the same namespace: the other key, after the
+    // reset seam (per-isolate cache).
+    resetEncryptionKeyCache();
+    const otherEnv = { ...makeEnv(kv), SESSION_ENCRYPTION_KEY: 'A'.repeat(43) + '=' };
+    const b1 = await resolveEncryptionKey(otherEnv);
+    expect(b1).not.toBe(a1);
+
+    // A different namespace: resolved independently (self-provisioned).
+    resetEncryptionKeyCache();
+    const { kv: kv3, store: raw3 } = countingKv();
+    const cEnv = { ...makeEnv(kv3), SESSION_ENCRYPTION_KEY: '' };
+    const c1 = await resolveEncryptionKey(cEnv);
+    expect(typeof c1).toBe('string');
+    expect(c1.length).toBeGreaterThan(0);
+    // The self-provisioned key was stored for the next cold isolate.
+    expect(raw3.get('bootstrap:session-key')).toBeDefined();
+  });
+});

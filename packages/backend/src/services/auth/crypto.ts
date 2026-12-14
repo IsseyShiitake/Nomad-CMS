@@ -73,33 +73,74 @@ const BOOTSTRAP_KEY = 'bootstrap:session-key';
  * also absent, 32 random bytes are generated, stored, and used thereafter.
  *
  * Tradeoff (documented for self-hosters): the generated key lives in the
- * same KV namespace as the data it encrypts — acceptable for a single-tenant
- * Worker whose only KV reader is the Worker itself. Two concurrent
- * first-boot requests could each generate a key (last write wins in KV); the
- * loser's single request still succeeds with its local key, and every later
- * request reads the winner.
+ * same KV namespace as the data it encrypts — it protects data at rest but
+ * NOT against someone who can read that namespace. Two concurrent first-boot
+ * requests could each generate a key (last write wins in KV); the loser's
+ * single request still succeeds with its local key, and every later request
+ * reads the winner.
+ *
+ * CACHE (audit 2026-12-14, B5): the resolution (the config-change guard
+ * read, the stored bootstrap read, the self-provisioning) happens at most
+ * ONCE per isolate per (namespace, secret). This function runs at the top
+ * of every auth-family request, and the per-call KV read it used to spend —
+ * even with the secret set — let an anonymous request loop burn the Free
+ * plan's 100,000 reads/day on nothing.
  */
+const resolvedKeyCache = new Map<KVNamespace, { secret: string | null; key: string }>();
+/** Namespaces already warned about running on a self-provisioned key. */
+const warnedSelfProvisioned = new Set<KVNamespace>();
+
+/** Test seam: forget every cached key and warning (per-isolate state). */
+export function resetEncryptionKeyCache(): void {
+  resolvedKeyCache.clear();
+  warnedSelfProvisioned.clear();
+}
+
 export async function resolveEncryptionKey(env: Env): Promise<string> {
-  if (env.SESSION_ENCRYPTION_KEY && env.SESSION_ENCRYPTION_KEY.trim()) {
+  const secret = env.SESSION_ENCRYPTION_KEY?.trim() || null;
+  const cached = resolvedKeyCache.get(env.SESSION_KV);
+  if (cached && cached.secret === secret) {
+    return cached.key;
+  }
+  const resolved = await resolveEncryptionKeyUncached(env, secret);
+  resolvedKeyCache.set(env.SESSION_KV, { secret, key: resolved });
+  return resolved;
+}
+
+/** One cold resolution for a (namespace, secret) pair. */
+async function resolveEncryptionKeyUncached(env: Env, secret: string | null): Promise<string> {
+  if (secret) {
     // Config change guard: when a bootstrap key was provisioned earlier and
     // a secret is configured NOW, every record encrypted under the old key
     // becomes undecryptable (sessions vanish, client logins fail closed).
     // Fail loud in the logs — the data cannot be migrated automatically.
     const stored = await env.SESSION_KV.get(BOOTSTRAP_KEY);
-    if (stored && stored.trim() && stored !== env.SESSION_ENCRYPTION_KEY) {
+    if (stored && stored.trim() && stored !== secret) {
       console.error(
         'SESSION_ENCRYPTION_KEY is set but records were previously encrypted with a self-provisioned key — existing sessions/client accesses/connections will fail to decrypt. Remove the secret (or re-create the records) to recover.',
       );
     }
-    return env.SESSION_ENCRYPTION_KEY;
+    return secret;
   }
   const stored = await env.SESSION_KV.get(BOOTSTRAP_KEY);
   if (stored && stored.trim()) {
+    warnSelfProvisionedOnce(env.SESSION_KV);
     return stored;
   }
   const generated = bytesToBase64(crypto.getRandomValues(new Uint8Array(KEY_BYTES)));
   await env.SESSION_KV.put(BOOTSTRAP_KEY, generated);
+  warnSelfProvisionedOnce(env.SESSION_KV);
   return generated;
+}
+
+/** Warns once per isolate that the key offers no protection against
+ * namespace readers (no secret material in the message). */
+function warnSelfProvisionedOnce(namespace: KVNamespace): void {
+  if (warnedSelfProvisioned.has(namespace)) return;
+  warnedSelfProvisioned.add(namespace);
+  console.warn(
+    'Running on a self-provisioned session encryption key (SESSION_ENCRYPTION_KEY not set). The key is stored in the same KV namespace as the data it encrypts — set the secret for full at-rest protection.',
+  );
 }
 
 /** Encrypts a plaintext string as base64(iv || ciphertext). */
