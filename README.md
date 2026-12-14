@@ -113,7 +113,7 @@ Your `wrangler.toml` is your file — it holds your Worker name, KV ids, and cli
 ## Security model
 
 - **GitHub credentials never reach the frontend.** The Cloudflare Worker is the only component that holds the GitHub OAuth client secret. The session token is carried in an **HttpOnly cookie** (never readable by JavaScript); the frontend only ever sees the user's public profile.
-- **GitHub and platform API tokens are encrypted at rest** in the Worker's KV namespace (`SESSION_ENCRYPTION_KEY`), so namespace read access alone does not expose them.
+- **GitHub and platform API tokens are encrypted at rest** in the Worker's KV namespace (`SESSION_ENCRYPTION_KEY`). With the key set as a Worker secret, namespace read access alone does not expose the tokens. Without it the Worker self-provisions a key and stores it in the same namespace — that protects the data at rest, but NOT against someone who can read that namespace. The setup script sets a generated key for new instances.
 - **Secrets are never committed.** The setup script pipes the client secret straight into `wrangler secret put`. Local development secrets live in `packages/backend/.dev.vars` (gitignored).
 - **Security headers + CORS + CSRF** are applied to every API response; the frontend ships a CSP meta tag, and the single-file bundle ports those headers 1:1.
 - **Operator pinning:** only `OPERATOR_LOGIN` may hold the admin role; every other GitHub login is rejected with `403 instance_locked`.

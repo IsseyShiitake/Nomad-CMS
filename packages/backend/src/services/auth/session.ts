@@ -39,6 +39,21 @@ const REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** KV key prefix for session records. */
 const SESSION_PREFIX = 'session:';
 
+/**
+ * The KV key a session token maps to (audit 2026-12-14, D1): the lowercase
+ * hex SHA-256 of the token, never the token itself. Anyone who can LIST the
+ * namespace used to hold every live session key verbatim — the cookie value
+ * is the bearer credential, so the key names leaked them all. Hashed keys
+ * reveal nothing; the (undocumented) legacy keys are NOT read — sessions
+ * issued before this change are invalid after the deploy (everyone signs in
+ * once, see the operator notes).
+ */
+async function sessionKey(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${SESSION_PREFIX}${hex}`;
+}
+
 export interface SessionRecord {
   /** GitHub access token, AES-GCM encrypted (base64 of iv||ciphertext). */
   githubToken: string;
@@ -168,7 +183,7 @@ export class SessionManager {
       githubTokenExpiresAt,
     };
 
-    await this.kv.put(`${SESSION_PREFIX}${token}`, JSON.stringify(record), {
+    await this.kv.put(await sessionKey(token), JSON.stringify(record), {
       expirationTtl: SESSION_TTL_SECONDS,
     });
 
@@ -177,7 +192,7 @@ export class SessionManager {
 
   /** Looks up a session by token. Returns null if missing/expired. */
   async getSession(token: string): Promise<SessionRecord | null> {
-    const value = await this.kv.get(`${SESSION_PREFIX}${token}`);
+    const value = await this.kv.get(await sessionKey(token));
     if (!value) {
       return null;
     }
@@ -234,15 +249,23 @@ export class SessionManager {
         clientId: parsed.clientId,
         githubTokenExpiresAt: parsed.githubTokenExpiresAt,
       };
-      await this.kv.put(`${SESSION_PREFIX}${token}`, JSON.stringify(refreshed), {
+      await this.kv.put(await sessionKey(token), JSON.stringify(refreshed), {
         expirationTtl: SESSION_TTL_SECONDS,
       });
     }
     return parsed;
   }
 
-  /** Deletes a session, logging the user out. */
+  /**
+   * Deletes a session, logging the user out. Reads first and deletes only
+   * when a record exists (audit 2026-12-14, B5): a made-up cookie used to
+   * cost one KV delete per request, and the Free plan allows only 1,000
+   * deletes a day — an anonymous logout loop could burn the quota.
+   */
   async deleteSession(token: string): Promise<void> {
-    await this.kv.delete(`${SESSION_PREFIX}${token}`);
+    const key = await sessionKey(token);
+    if ((await this.kv.get(key)) !== null) {
+      await this.kv.delete(key);
+    }
   }
 }

@@ -17,7 +17,7 @@ export {
 } from './githubGrant';
 export type { GitHubOAuthConfig } from './githubGrant';
 export { isOperatorLogin } from './operator';
-export { resolveEncryptionKey } from './crypto';
+export { resolveEncryptionKey, resetEncryptionKeyCache } from './crypto';
 export {
   generateCodeVerifier,
   generateOAuthState,
