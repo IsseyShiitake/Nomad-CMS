@@ -387,6 +387,20 @@ export class DomHtmlParser implements HtmlParser {
     }
 
     const oldOuter = element.outerHTML;
+    // A text edit whose value equals the element's current (rendered) text
+    // is a no-op (T5): without this guard the DOM rebuild would replace the
+    // source's own formatting with the collapsed serialization even though
+    // nothing changed, so an untouched save would reformat the page.
+    // EXCEPTION: elements with flattenable children still apply the edit —
+    // an equal-value edit there is the user CONFIRMING the flatten warning,
+    // and the markup must actually be removed (audit 2026-11-15 flow).
+    if (
+      operation.type === 'edit-text' &&
+      operation.value === target.textContent &&
+      !target.containsMarkup
+    ) {
+      return { document, error: null };
+    }
     // Occurrence data for the default anchor (the target): the switch below
     // mutates the element (text edit, src change, removal), which would
     // break identical-element counting afterwards — so when the needle turns
@@ -553,9 +567,18 @@ function editText(element: Element, value: string | null): string | null {
     return 'Text value is required.';
   }
 
-  // Replace all child nodes with the edited content. Newlines typed in the
-  // editor become <br> so line breaks survive into the committed HTML; a
-  // value without newlines yields a single text node, exactly as before.
+  // Whitespace-preserving elements (pre-family tags, inline pre styles)
+  // show their text verbatim: newlines typed in the editor become REAL
+  // newlines — a <br> inside a <pre> would render as an extra line break
+  // (T5).
+  if (isWhitespacePreserving(element)) {
+    element.textContent = value;
+    return null;
+  }
+
+  // Whitespace-collapsing elements keep newline → <br>: line breaks typed
+  // in the editor are intentional and must survive into the committed HTML;
+  // a value without newlines yields a single text node, exactly as before.
   const doc = element.ownerDocument;
   const nodes = value.split('\n').flatMap((segment, index) =>
     index === 0
@@ -750,12 +773,87 @@ function insertSibling(
 }
 
 /**
- * Serialises an element's visible text with line breaks preserved:
- * `<br>` becomes `\n`, nested inline markup flattens to its text (matching
- * the previous textContent semantics) — so the editor's multi-line
- * textarea shows existing line breaks when a page loads.
+ * Elements whose text the editor must show VERBATIM (audit 2026-12-14, T5):
+ * the whitespace-preserving tags, plus any element whose own inline style
+ * sets a pre-family white-space. Everything else is whitespace-collapsing:
+ * its text is shown the way a browser renders it.
+ *
+ * LIMITATION: a white-space rule in the page's own stylesheet (a class like
+ * `.code { white-space: pre }`) is not detectable here — the parser sees
+ * only the DOM, not the author's CSS. Such an element is treated as
+ * collapsing; the editor's textarea then shows collapsed text.
+ */
+const WHITESPACE_PRESERVING_TAGS = new Set(['pre', 'listing', 'plaintext', 'xmp', 'textarea']);
+const PRE_WHITE_SPACE_STYLE = /white-space\s*:\s*(pre|pre-wrap|pre-line|break-spaces)\b/i;
+
+/** Whether an element's text must be preserved verbatim (see above). */
+function isWhitespacePreserving(element: Element): boolean {
+  if (WHITESPACE_PRESERVING_TAGS.has(element.tagName.toLowerCase())) return true;
+  const style = element.getAttribute('style');
+  return style !== null && PRE_WHITE_SPACE_STYLE.test(style);
+}
+
+/**
+ * Tags that are block-level by default: their leading/trailing whitespace
+ * never renders, so the editor's text for them is trimmed (inline editable
+ * elements keep their edge spaces — those are significant there).
+ */
+const BLOCK_DEFAULT_TAGS = new Set([
+  'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
+  'blockquote', 'section', 'article', 'aside', 'header', 'footer', 'main',
+  'nav', 'figure', 'figcaption', 'dl', 'dt', 'dd', 'td', 'th', 'caption',
+  'address', 'details', 'summary', 'fieldset', 'legend', 'dialog',
+]);
+
+/**
+ * Serialises an element's visible text the way a browser RENDERS it
+ * (audit 2026-12-14, T5): every run of whitespace (space, tab, LF, CR, FF)
+ * becomes one space, whitespace next to a `<br>` is removed (it renders as
+ * nothing at a line start/end), `<br>` shows as `\n`, and block-default
+ * tags are edge-trimmed. The old raw walk — which showed the source's own
+ * line breaks and indentation — is kept only for whitespace-preserving
+ * elements (see isWhitespacePreserving); editing raw text used to turn
+ * every source newline into a committed `<br>`.
  */
 function elementToText(element: Element): string {
+  if (isWhitespacePreserving(element)) {
+    return rawElementText(element);
+  }
+  // Internal marker for a <br> so whitespace around breaks can be stripped
+  // without touching text-node newlines.
+  const BR = '\u0000';
+  let text = '';
+  const walk = (node: Node): void => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child instanceof Text) {
+        // NBSP (\u00A0) is not whitespace — it renders as a space and is
+        // significant; only the collapsing set is folded.
+        text += child.data.replace(/[ \t\n\r\f]+/g, ' ');
+      } else if (child instanceof HTMLBRElement) {
+        text += BR;
+      } else if (child instanceof Element) {
+        walk(child);
+      }
+    }
+  };
+  walk(element);
+  // Whitespace adjacent to a <br> renders as nothing.
+  text = text.replaceAll(` ${BR}`, BR).replaceAll(`${BR} `, BR);
+  text = text.replaceAll(BR, '\n');
+  // Runs left over from joining adjacent inline nodes collapse to one space.
+  text = text.replace(/ +/g, ' ');
+  if (BLOCK_DEFAULT_TAGS.has(element.tagName.toLowerCase())) {
+    text = text.replace(/^ +/, '').replace(/ +$/, '');
+  }
+  return text;
+}
+
+/**
+ * Raw serialisation with line breaks preserved: `<br>` becomes `\n`, nested
+ * inline markup flattens to its text. Used for whitespace-preserving
+ * elements, whose text the browser shows verbatim.
+ */
+function rawElementText(element: Element): string {
   let text = '';
   for (const node of element.childNodes) {
     if (node instanceof Text) {
@@ -763,7 +861,7 @@ function elementToText(element: Element): string {
     } else if (node instanceof HTMLBRElement) {
       text += '\n';
     } else if (node instanceof Element) {
-      text += elementToText(node);
+      text += rawElementText(node);
     }
   }
   return text;

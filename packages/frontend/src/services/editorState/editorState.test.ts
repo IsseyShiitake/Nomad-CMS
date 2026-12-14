@@ -822,3 +822,63 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     expect(savePage).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('InMemoryEditorController text edits do not inject line breaks (audit 2026-12-14, T5)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const T5_FIXTURE = `<!doctype html>
+<html><head><title>T</title></head><body>
+  <p>
+    Welcome to our studio. We make things
+    with care and ship them worldwide.
+  </p>
+  <h1>Everything else stays byte-identical</h1>
+</body></html>`;
+
+  it('a one-word edit commits the rendered text without <br> and without touching the rest', async () => {
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: {
+        uploadImage: async () => {
+          throw new Error('no upload expected');
+        },
+        listImages: async () => [],
+      },
+    });
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'index.html',
+      content: T5_FIXTURE,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    const document = await controller.loadPage('index.html', 'generic');
+    const p = document.elements.find((e) => e.tagName === 'p')!;
+
+    // What the textarea shows is what the user edits: fix one word.
+    const edited = p.textContent!.replace('We make things', 'We craft things');
+    const outcome = controller.applyEdit({ elementId: p.id, type: 'edit-text', value: edited });
+    expect(outcome.error).toBeNull();
+
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    // Zero <br> injected into the paragraph, and the corrected wording.
+    expect(committed).not.toContain('<br>');
+    expect(committed).toContain('We craft things');
+    // The file outside the paragraph is byte-identical to the source.
+    expect(committed).toBe(
+      T5_FIXTURE.replace(
+        `<p>
+    Welcome to our studio. We make things
+    with care and ship them worldwide.
+  </p>`,
+        '<p>Welcome to our studio. We craft things with care and ship them worldwide.</p>',
+      ),
+    );
+  });
+});
