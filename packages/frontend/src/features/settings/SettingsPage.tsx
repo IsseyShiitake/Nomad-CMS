@@ -67,6 +67,12 @@ export function SettingsPage() {
   // Pending revoke/delete confirmation.
   const [pending, setPending] = useState<PendingAction | null>(null);
 
+  // In-flight guards (audit 2026-12-14): one review action at a time —
+  // a double-click must never merge or close twice — and one password
+  // reset at a time.
+  const [isApproving, setIsApproving] = useState(false);
+  const [resettingId, setResettingId] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     if (!isAdmin) {
       setIsLoading(false);
@@ -138,6 +144,8 @@ export function SettingsPage() {
   };
 
   const handleResetPassword = async (access: ClientAccess) => {
+    if (resettingId) return;
+    setResettingId(access.clientId);
     setError(null);
     try {
       const { password } = await resetClientPassword(access.clientId);
@@ -145,6 +153,8 @@ export function SettingsPage() {
       await load();
     } catch {
       setError(m.settings.resetFailed);
+    } finally {
+      setResettingId(null);
     }
   };
 
@@ -169,13 +179,17 @@ export function SettingsPage() {
 
   /** Approves a pending change: merges it and publishes. */
   const handleApprove = async (pull: ReviewPullRequest) => {
+    if (isApproving) return;
+    setIsApproving(true);
     setError(null);
     try {
       const result = await mergeReviewPullRequest(pull.owner, pull.repo, pull.number);
+      // Reload FIRST (load() clears the banner), then surface the failure —
+      // the old order let the reload erase the warning (audit 2026-12-14).
+      await load();
       if (result.failures.length > 0) {
         setError(m.settings.reviewApprovePublishFailed);
       }
-      await load();
     } catch (error) {
       // Only a real conflict gets the resolve-on-GitHub explanation;
       // anything else is a transient failure worth a plain retry.
@@ -184,11 +198,15 @@ export function SettingsPage() {
       } else {
         setError(m.settings.actionFailed);
       }
+    } finally {
+      setIsApproving(false);
     }
   };
 
   /** Rejects a pending change (confirmed via dialog): closes it and resets the branch. */
   const handleReject = async (pull: ReviewPullRequest) => {
+    if (isApproving) return;
+    setIsApproving(true);
     setError(null);
     try {
       await closeReviewPullRequest(pull.owner, pull.repo, pull.number);
@@ -196,6 +214,7 @@ export function SettingsPage() {
     } catch {
       setError(m.settings.reviewRejectFailed);
     } finally {
+      setIsApproving(false);
       setPending(null);
     }
   };
@@ -304,6 +323,7 @@ export function SettingsPage() {
                         type="button"
                         className="btn btn--primary"
                         onClick={() => void handleApprove(pull)}
+                        disabled={isApproving}
                       >
                         {m.settings.reviewApprove}
                       </button>
@@ -311,6 +331,7 @@ export function SettingsPage() {
                         type="button"
                         className="btn btn--danger"
                         onClick={() => setPending({ kind: 'reject', pull })}
+                        disabled={isApproving}
                       >
                         {m.settings.reviewReject}
                       </button>
@@ -470,6 +491,7 @@ export function SettingsPage() {
                             type="button"
                             className="btn"
                             onClick={() => void handleResetPassword(access)}
+                            disabled={resettingId !== null}
                           >
                             {m.settings.resetPassword}
                           </button>

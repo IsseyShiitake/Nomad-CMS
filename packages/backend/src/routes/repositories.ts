@@ -138,8 +138,13 @@ async function resolveReviewMode(
 
 /**
  * Prepares the review branch for an approval-mode write. Returns the branch
- * name and the already-open pull request (null when none), so the caller can
- * hand it to ensureReviewPullRequest instead of re-fetching it.
+ * name and the already-open pull request (null when none).
+ *
+ * The returned PR is a pre-commit snapshot only: the save route re-reads it
+ * after the commit lands (audit 2026-12-14) because an approval or rejection
+ * may have closed it mid-save — a stale or dead PR must never be handed back
+ * as pending. The upload route, which does not race the same way, still
+ * passes it to ensureReviewPullRequest as a short-circuit.
  *
  * Lifecycle: when no pull request is open for the branch, the branch is
  * deleted (when present) and re-created from the current default-branch HEAD —
@@ -849,13 +854,33 @@ export const repositoryRoutes = {
             pageCommitMessage(safePath),
             branch,
           );
+          // Audit 2026-12-14: the PR read before the commit may have been
+          // merged or rejected while the commit was in flight. Re-read it
+          // once the commit has landed: a dead PR must never be handed back
+          // as pending. When it is gone, the save is rejected with
+          // review_closed — the editor stays dirty and the next save opens
+          // a fresh review (prepareReviewBranch re-anchors from the
+          // production HEAD). A save that never had an open PR (the first
+          // one) proceeds as before.
+          const stillOpen = await client.findOpenPullRequest(
+            decodeSegment(owner),
+            decodeSegment(repo),
+            branch,
+          );
+          if (openPr && !stillOpen) {
+            return jsonError(
+              'review_closed',
+              'This change was already reviewed while you were saving. Save again to submit it anew.',
+              409,
+            );
+          }
           const prUrl = await ensureReviewPullRequest(
             client,
             decodeSegment(owner),
             decodeSegment(repo),
             review.clientId,
             review.label,
-            openPr,
+            stillOpen,
           );
           const payload: SavePageResult = {
             success: true,

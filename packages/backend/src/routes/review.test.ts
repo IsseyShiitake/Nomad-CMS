@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Env } from '../env';
 import { ClientStore, SessionManager } from '../services/auth';
+import { ConnectionStore } from '../services/deploy';
 import { clientsRoutes } from './clients';
 import { repositoryRoutes } from './repositories';
 import { reviewRoutes } from './review';
@@ -475,6 +476,26 @@ describe('review workflow', () => {
         if (url.endsWith('/pulls/7/merge')) {
           return new Response('{"message":"conflict"}', { status: 409 });
         }
+        // The merge route reads the PR and the repository before merging
+        // (audit 2026-12-14 validation) — answer those reads.
+        if (url.endsWith('/pulls/7')) {
+          return new Response(JSON.stringify(pr(7, 'cms/acme-corp')));
+        }
+        if (url === 'https://api.github.com/repos/octocat/site') {
+          return new Response(
+            JSON.stringify({
+              id: 1,
+              name: 'site',
+              owner: { login: 'octocat', avatar_url: null },
+              full_name: 'octocat/site',
+              default_branch: 'main',
+              description: null,
+              private: true,
+              html_url: 'https://github.com/octocat/site',
+              updated_at: '2026-11-09T00:00:00Z',
+            }),
+          );
+        }
         return new Response(null, { status: 404 });
       }),
     );
@@ -522,6 +543,26 @@ describe('review workflow', () => {
         if (url.endsWith('/pulls/7/merge')) {
           return new Response(JSON.stringify({ message: 'Pull Request is not mergeable' }), { status: 405 });
         }
+        // The merge route reads the PR and the repository before merging
+        // (audit 2026-12-14 validation) — answer those reads.
+        if (url.endsWith('/pulls/7')) {
+          return new Response(JSON.stringify(pr(7, 'cms/acme-corp')));
+        }
+        if (url === 'https://api.github.com/repos/octocat/site') {
+          return new Response(
+            JSON.stringify({
+              id: 1,
+              name: 'site',
+              owner: { login: 'octocat', avatar_url: null },
+              full_name: 'octocat/site',
+              default_branch: 'main',
+              description: null,
+              private: true,
+              html_url: 'https://github.com/octocat/site',
+              updated_at: '2026-11-09T00:00:00Z',
+            }),
+          );
+        }
         return new Response(null, { status: 404 });
       }),
     );
@@ -563,5 +604,139 @@ describe('review workflow', () => {
       ctx,
     );
     expect(response.status).toBe(403);
+  });
+});
+
+describe('review merge/close validation (audit 2026-12-14)', () => {
+  // Same harness as above; isolated state per test.
+  let kv: KVNamespace;
+  let ctx: RouteContext;
+  let adminSession: string;
+  let github: GithubState;
+  let fetchMock: Mock;
+
+  beforeEach(async () => {
+    ({ kv } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    github = { branches: new Map(), openPulls: new Map(), closedPulls: [], mergedPulls: [], writes: [] };
+    fetchMock = stubGithub(github);
+    const sessions = new SessionManager(kv, KEY);
+    adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: null,
+      avatarUrl: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function mergeRequest(number = 7) {
+    return reviewRoutes.handle(
+      `/octocat/site/${number}/merge`,
+      new Request(`http://localhost/api/review/octocat/site/${number}/merge`, {
+        method: 'POST',
+        headers: { Cookie: `__Host-cms_session=${adminSession}`, 'X-CSRF-Token': 'test' },
+      }),
+      ctx,
+    );
+  }
+
+  it('rejects a PR whose base is not the repository default branch', async () => {
+    const retargeted = { ...pr(7, 'cms/acme-corp'), base: { ref: 'staging' } };
+    github.openPulls.set('cms/acme-corp', retargeted);
+
+    const response = await mergeRequest();
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('invalid_review_target');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('rejects a closed PR', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'closed'));
+
+    const response = await mergeRequest();
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('invalid_review_target');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('rejects a PR whose head is not a cms/* branch', async () => {
+    github.openPulls.set('feature-x', pr(7, 'feature-x'));
+
+    const response = await mergeRequest();
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('invalid_review_target');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('deletes the head branch after a successful merge', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+    github.branches.set('cms/acme-corp', 'head-sha');
+
+    const response = await mergeRequest();
+    expect(response.status).toBe(200);
+    expect(github.mergedPulls).toContain(7);
+    // A late commit can no longer land on the merged branch.
+    expect(github.branches.has('cms/acme-corp')).toBe(false);
+  });
+
+  it('reports a thrown publish as a deploy failure while the merge stays a success', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+    github.branches.set('cms/acme-corp', 'head-sha');
+    // A Vercel connection whose project listing explodes: resolveLinks then
+    // throws inside triggerProductionDeploy — the old code swallowed it.
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put({
+      platform: 'vercel',
+      owner: 'octocat',
+      token: 'v-secret',
+      accountId: null,
+      accountName: 'Octo',
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      tokenInvalid: false,
+    });
+    const inner = fetchMock;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes('api.vercel.com')) {
+          throw new Error('platform unreachable');
+        }
+        return inner(input, init);
+      }),
+    );
+
+    const response = await mergeRequest();
+    expect(response.status).toBe(200);
+    const payload = await data<{ success: boolean; published: boolean; failures: Array<{ platform: string; error: string }> }>(response);
+    expect(payload.success).toBe(true);
+    expect(github.mergedPulls).toContain(7);
+    expect(payload.failures).toHaveLength(1);
+    expect(payload.failures[0]!.platform).toBe('deploy');
+    expect(payload.failures[0]!.error).toContain('platform unreachable');
+  });
+
+  it('close rejects a closed PR and a non-cms head', async () => {
+    github.openPulls.set('feature-x', pr(7, 'feature-x'));
+    const closed = await reviewRoutes.handle(
+      '/octocat/site/7/close',
+      new Request('http://localhost/api/review/octocat/site/7/close', {
+        method: 'POST',
+        headers: { Cookie: `__Host-cms_session=${adminSession}`, 'X-CSRF-Token': 'test' },
+      }),
+      ctx,
+    );
+    expect(closed.status).toBe(409);
+    expect((await closed.json() as { error: { code: string } }).error.code).toBe('invalid_review_target');
+    expect(github.closedPulls).not.toContain(7);
+    expect(github.branches.has('feature-x')).toBe(false);
   });
 });

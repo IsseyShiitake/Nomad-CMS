@@ -1418,3 +1418,105 @@ describe('contents route path traversal (audit 2026-12-14, B1)', () => {
     expect(ok.status).toBe(200);
   });
 });
+
+describe('review-mode save vs merge race (audit 2026-12-14)', () => {
+  let kv: KVNamespace;
+  let ctx: RouteContext;
+  let clientSession: string;
+
+  beforeEach(async () => {
+    ({ kv } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    const store = new ClientStore(kv, KEY);
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: 'hash',
+      salt: 'salt',
+      githubToken: await store.encryptGitHubToken(ADMIN_TOKEN),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      requireApproval: true,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+    clientSession = await sessions.createClientSession(
+      ADMIN_TOKEN,
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      'acme-corp',
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('answers 409 review_closed when the PR is gone by the time the commit lands', async () => {
+    // First findOpenPullRequest (branch preparation) answers the PR; the
+    // second (after the commit) answers none — the admin merged in between.
+    let pullLookups = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/pulls?') && method === 'GET') {
+          pullLookups += 1;
+          return new Response(
+            pullLookups === 1
+              ? JSON.stringify([{ number: 7, html_url: 'https://github.com/octocat/site/pull/7', head: { ref: 'cms/acme-corp' }, base: { ref: 'main' }, state: 'open' }])
+              : '[]',
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/branches/') && method === 'GET') {
+          return new Response(JSON.stringify({ commit: { sha: 'branch-sha' } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/commits/HEAD')) {
+          return new Response(JSON.stringify({ sha: 'head-sha' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (method === 'PUT' && url.includes('/contents/')) {
+          return new Response(
+            JSON.stringify({ content: { path: 'index.html', name: 'index.html', sha: 'new-sha', size: 10 } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{"message":"unmocked"}', { status: 500 });
+      }),
+    );
+
+    const response = await repositoryRoutes.handle(
+      '/octocat/site/pages/index.html',
+      new Request('http://localhost/api/repositories/octocat/site/pages/index.html', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-cms_session=${clientSession}`,
+          'X-CSRF-Token': 'test',
+        },
+        body: JSON.stringify({ content: '<h1>Edited</h1>', sha: 'file-sha' }),
+      }),
+      ctx,
+    );
+
+    expect(response.status).toBe(409);
+    const body = await errorBody(response);
+    expect(body.error?.code).toBe('review_closed');
+    const text = JSON.stringify(body);
+    // The dead PR's URL is never handed back as pending.
+    expect(text).not.toContain('pull/7');
+  });
+});
