@@ -549,6 +549,7 @@ export function EditorView({
                   element={element}
                   callbacks={callbacks}
                   images={images}
+                  pagePath={path}
                   isActive={element.id === activeElementId}
                   onActivate={(id) => activateElement(id, true)}
                 />

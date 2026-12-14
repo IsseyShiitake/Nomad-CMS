@@ -335,3 +335,75 @@ describe('ElementEditor file size gate (audit 2026-12-14, D7)', () => {
     expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', atLimit);
   });
 });
+
+describe('ElementEditor picker writes page-relative paths (audit 2026-12-14, T8)', () => {
+  const IMAGES = [
+    { path: 'images/old.png', name: 'old.png', size: 10, mimeType: 'image/png', sha: 'a', updatedAt: null },
+  ];
+
+  it('converts the picked repository path relative to a nested page', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={IMAGES}
+            pagePath="blog/post.html"
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const select = screen.getByRole('combobox', { name: 'Pick an existing image from the repository' });
+    fireEvent.change(select, { target: { value: 'images/old.png' } });
+    expect(callbacks.onReplaceImage).toHaveBeenCalledWith('el--img', '../images/old.png');
+  });
+
+  it('keeps the repository path verbatim on a root page', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={IMAGES}
+            pagePath="index.html"
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const select = screen.getByRole('combobox', { name: 'Pick an existing image from the repository' });
+    fireEvent.change(select, { target: { value: 'images/old.png' } });
+    expect(callbacks.onReplaceImage).toHaveBeenCalledWith('el--img', 'images/old.png');
+  });
+
+  it('keeps a hand-typed src verbatim on a nested page', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={IMAGES}
+            pagePath="blog/post.html"
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const field = screen.getByRole('textbox') as HTMLInputElement;
+    fireEvent.change(field, { target: { value: 'images/typed.png' } });
+    expect(callbacks.onReplaceImage).toHaveBeenCalledWith('el--img', 'images/typed.png');
+  });
+});
