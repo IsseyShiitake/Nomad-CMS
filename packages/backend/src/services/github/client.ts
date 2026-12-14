@@ -18,6 +18,22 @@ import type {
 } from '@cms/shared';
 import { bytesToBase64 } from '../../core/encoding';
 
+/**
+ * Computes the git blob sha of raw bytes: SHA-1 over
+ * `blob <byteLength>\0` + bytes (WebCrypto). The GitHub tree carries blob
+ * shas, so comparing the upload's blob sha with the tree item's sha tells
+ * identical content from a DIFFERENT image stored under the same name —
+ * an upload must never overwrite the latter (audit 2026-12-14, D4).
+ */
+export async function gitBlobSha(bytes: Uint8Array): Promise<string> {
+  const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
+  const payload = new Uint8Array(header.length + bytes.byteLength);
+  payload.set(header);
+  payload.set(bytes, header.length);
+  const digest = await crypto.subtle.digest('SHA-1', payload);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 /** GitHub user object from the API. */
 interface GitHubUser {
   id: number;

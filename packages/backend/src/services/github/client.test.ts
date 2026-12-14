@@ -8,7 +8,7 @@
  * page and a subsequent save would commit the blank over the real file.
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { GitHubClient } from './client';
+import { GitHubClient, gitBlobSha } from './client';
 
 describe('GitHubClient.readFile large-file fallback', () => {
   let fetchSpy: Mock;
@@ -392,5 +392,20 @@ describe('GitHubClient.uploadImage base64 encoding (audit 2026-12-14)', () => {
       }
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('gitBlobSha (audit 2026-12-14, D4)', () => {
+  it('computes the git blob sha over "blob <len>\\0" + bytes', async () => {
+    // The empty blob and two canonical git vectors.
+    expect(await gitBlobSha(new Uint8Array(0))).toBe(
+      'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+    );
+    expect(await gitBlobSha(new TextEncoder().encode('hello world\n'))).toBe(
+      '3b18e512dba79e4c8300dd08aeb37f8e728b8dad',
+    );
+    expect(await gitBlobSha(new TextEncoder().encode('what is up, doc?'))).toBe(
+      'bd9dbf5aae1a3862dd1526723246b20206e5fc37',
+    );
   });
 });

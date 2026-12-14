@@ -944,3 +944,271 @@ describe('upload size gates (audit 2026-12-14, D7)', () => {
     }
   });
 });
+
+describe('image upload never overwrites a different image (audit 2026-12-14, D4)', () => {
+  // Blob shas of the two fixed payloads used below (git blob header included).
+  const SHA_TEN_A = '1a4ef0a13676bd250bc7a339220069966d340462'; // "aaaaaaaaaa"
+  const TEN_A_BYTES = new TextEncoder().encode('aaaaaaaaaa');
+  const OTHER_BYTES = new TextEncoder().encode('different');
+
+  /** A tree item as GitHub returns it. */
+  function blob(path: string, sha: string, size = 10) {
+    return { path, type: 'blob', sha, size, mode: '100644' };
+  }
+
+  /**
+   * URL-dispatching fetch stub for the GitHub API. `tree` answers every
+   * recursive tree read; `onPut` receives the target path and body.
+   */
+  function githubStub(
+    tree: Array<ReturnType<typeof blob>>,
+    onPut: (path: string, body: Record<string, unknown>, call: number) => Response,
+  ) {
+    let putCalls = 0;
+    const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/git/trees/') && method === 'GET') {
+        return new Response(JSON.stringify({ sha: 'tree-sha', tree, truncated: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/contents/images/') && method === 'PUT') {
+        putCalls += 1;
+        const path = url.slice(url.indexOf('/contents/') + '/contents/'.length).split('?')[0]!;
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return onPut(decodeURIComponent(path), body, putCalls);
+      }
+      // Review-branch scaffolding: one open PR and an existing branch.
+      if (url.includes('/pulls?') && method === 'GET') {
+        return new Response(
+          JSON.stringify([{ number: 7, html_url: 'https://github.com/octocat/site/pull/7', state: 'open' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/branches/') && method === 'GET') {
+        return new Response(JSON.stringify({ name: 'x', commit: { sha: 'branch-sha' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{"message":"unmocked"}', { status: 500 });
+    });
+    return { spy, putCount: () => putCalls };
+  }
+
+  function putOk(path: string, name: string): Response {
+    return new Response(
+      JSON.stringify({
+        content: { path, name, size: 10, sha: 'sha-uploaded' },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+
+  async function adminSession(kv: KVNamespace): Promise<string> {
+    const sessions = new SessionManager(kv, KEY);
+    return sessions.createSession(ADMIN_TOKEN, {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+  }
+
+  async function reviewSession(kv: KVNamespace): Promise<string> {
+    const sessions = new SessionManager(kv, KEY);
+    const store = new ClientStore(kv, KEY);
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: 'hash',
+      salt: 'salt',
+      githubToken: await store.encryptGitHubToken(ADMIN_TOKEN),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      requireApproval: true,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+    return sessions.createClientSession(
+      ADMIN_TOKEN,
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      'acme-corp',
+    );
+  }
+
+  async function upload(session: string, bytes: Uint8Array, ctx: RouteContext) {
+    return repositoryRoutes.handle(
+      '/octocat/site/images',
+      new Request('http://localhost/api/repositories/octocat/site/images', {
+        method: 'POST',
+        headers: {
+          Cookie: `__Host-cms_session=${session}`,
+          'X-CSRF-Token': 'x',
+          'Content-Type': 'multipart/form-data; boundary=x',
+        },
+        body: multipart('photo.jpg', 'image/jpeg', bytes),
+      }),
+      ctx,
+    );
+  }
+
+  /** Minimal multipart body with a named file field. */
+  function multipart(name: string, type: string, bytes: Uint8Array): string {
+    return (
+      '--x\r\n' +
+      `Content-Disposition: form-data; name="file"; filename="${name}"\r\n` +
+      `Content-Type: ${type}\r\n` +
+      '\r\n' +
+      Buffer.from(bytes).toString('latin1') +
+      '\r\n' +
+      '--x--\r\n'
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('uploads to images/photo-2.jpg with no sha when a different photo.jpg exists', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await adminSession(kv);
+    const { spy } = githubStub([blob('images/photo.jpg', SHA_TEN_A)], () =>
+      putOk('images/photo-2.jpg', 'photo-2.jpg'),
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, OTHER_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string } }>(response);
+    expect(payload.image.path).toBe('images/photo-2.jpg');
+    const putUrl = String(spy.mock.calls.find((c) => String(c[0]).includes('/contents/images/'))![0]);
+    expect(putUrl).toContain('/contents/images/photo-2.jpg');
+    const putBody = JSON.parse(
+      String(spy.mock.calls.find((c) => String(c[0]).includes('/contents/images/'))![1]!.body),
+    ) as Record<string, unknown>;
+    expect('sha' in putBody).toBe(false);
+  });
+
+  it('skips to photo-3.jpg when photo-2.jpg is also taken', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await adminSession(kv);
+    const { spy } = githubStub(
+      [blob('images/photo.jpg', SHA_TEN_A), blob('images/photo-2.jpg', 'other-sha')],
+      (path) => putOk(path, path.split('/').pop()!),
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, OTHER_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string } }>(response);
+    expect(payload.image.path).toBe('images/photo-3.jpg');
+  });
+
+  it('answers 201 with the existing asset and never PUTs identical content', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await adminSession(kv);
+    const { spy, putCount } = githubStub([blob('images/photo.jpg', SHA_TEN_A, 10)], () =>
+      putOk('images/photo.jpg', 'photo.jpg'),
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, TEN_A_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string; sha: string; size: number } }>(response);
+    expect(payload.image.path).toBe('images/photo.jpg');
+    expect(payload.image.sha).toBe(SHA_TEN_A);
+    expect(payload.image.size).toBe(10);
+    expect(putCount()).toBe(0);
+  });
+
+  it('retries with the next suffix when the PUT loses a race (422)', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await adminSession(kv);
+    const { spy } = githubStub(
+      [blob('images/photo.jpg', SHA_TEN_A)],
+      (_path, _body, call) => {
+        if (call === 1) {
+          // The path appeared between the tree read and this write.
+          return new Response('{"message":"sha was not provided"}', { status: 422 });
+        }
+        return putOk('images/photo-3.jpg', 'photo-3.jpg');
+      },
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, OTHER_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string } }>(response);
+    expect(payload.image.path).toBe('images/photo-3.jpg');
+  });
+
+  // The same three core cases against the REVIEW branch's tree.
+  it('suffixes and omits sha on the review branch tree', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await reviewSession(kv);
+    const { spy } = githubStub([blob('images/photo.jpg', SHA_TEN_A)], (path) =>
+      putOk(path, path.split('/').pop()!),
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, OTHER_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string }; pendingApproval: boolean }>(response);
+    expect(payload.image.path).toBe('images/photo-2.jpg');
+    expect(payload.pendingApproval).toBe(true);
+    // The tree read targeted the review branch, not HEAD.
+    const treeUrl = String(spy.mock.calls.find((c) => String(c[0]).includes('/git/trees/'))![0]);
+    expect(treeUrl).toContain('cms%2Facme-corp');
+    const putCall = spy.mock.calls.find((c) => String(c[0]).includes('/contents/images/'))!;
+    const putBody = JSON.parse(String(putCall[1]!.body)) as Record<string, unknown>;
+    expect(putBody.branch).toBe('cms/acme-corp');
+    expect('sha' in putBody).toBe(false);
+  });
+
+  it('never PUTs identical content on the review branch', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await reviewSession(kv);
+    const { spy, putCount } = githubStub([blob('images/photo.jpg', SHA_TEN_A)], () =>
+      putOk('images/photo.jpg', 'photo.jpg'),
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, TEN_A_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string; sha: string } }>(response);
+    expect(payload.image.path).toBe('images/photo.jpg');
+    expect(payload.image.sha).toBe(SHA_TEN_A);
+    expect(putCount()).toBe(0);
+  });
+
+  it('skips to the next free suffix on the review branch tree', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await reviewSession(kv);
+    const { spy } = githubStub(
+      [blob('images/photo.jpg', SHA_TEN_A), blob('images/photo-2.jpg', 'other')],
+      (path) => putOk(path, path.split('/').pop()!),
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, OTHER_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string } }>(response);
+    expect(payload.image.path).toBe('images/photo-3.jpg');
+  });
+});

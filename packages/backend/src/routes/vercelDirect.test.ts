@@ -328,3 +328,96 @@ describe('vercel-direct repository fallback', () => {
     expect(body.error?.code).toBe('deploy_error');
   });
 });
+
+describe('vercel-direct image upload never overwrites (audit 2026-12-14, D4)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('suffixes a same-named upload instead of replacing images/photo.jpg', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put({
+      platform: 'vercel',
+      owner: 'octocat',
+      token: 'v-secret',
+      accountId: null,
+      accountName: 'Octo',
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      tokenInvalid: false,
+    });
+
+    const deployBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/projects/site')) {
+        return new Response(JSON.stringify(DIRECT_PROJECT), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/files') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            { name: 'index.html', type: 'file', uid: 'uid-1' },
+            {
+              name: 'images',
+              type: 'directory',
+              children: [{ name: 'photo.jpg', type: 'file', uid: 'uid-9', size: 10 }],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v2/files') && method === 'POST') {
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/v13/deployments') && method === 'POST') {
+        deployBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({ id: 'dpl_9', url: 'site-9.vercel.app', readyState: 'READY', createdAt: 3 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{"message":"unmocked"}', { status: 500 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const response = await repositoryRoutes.handle(
+      '/vercel/site/images',
+      new Request('http://localhost/api/repositories/vercel/site/images', {
+        method: 'POST',
+        headers: {
+          Cookie: `__Host-cms_session=${adminSession}`,
+          'X-CSRF-Token': 'x',
+          'Content-Type': 'multipart/form-data; boundary=x',
+        },
+        body:
+          '--x\r\n' +
+          'Content-Disposition: form-data; name="file"; filename="photo.jpg"\r\n' +
+          'Content-Type: image/jpeg\r\n' +
+          '\r\n' +
+          'differentbytes\r\n' +
+          '--x--\r\n',
+      }),
+      ctx,
+    );
+
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string } }>(response);
+    expect(payload.image.path).toBe('images/photo-2.jpg');
+    // The deployment manifest carries the suffixed file, not a replacement.
+    const files = (deployBodies[0]!.files as Array<{ file: string }>).map((f) => f.file);
+    expect(files).toContain('images/photo-2.jpg');
+  });
+});

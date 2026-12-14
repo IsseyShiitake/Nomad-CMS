@@ -27,12 +27,14 @@ import type {
   SessionKind,
 } from '@cms/shared';
 import {
+  basename,
   CMS_PLACEHOLDER_IMAGE_SRC,
   MAX_IMAGE_BYTES,
   MAX_PAGE_BYTES,
   safePagePath,
   safeAssetPath,
   sanitizeImageFileName,
+  suffixedImageName,
 } from '@cms/shared';
 import { readSessionToken, json, jsonError, SECURITY_HEADERS } from '../core/http';
 import { ClientStore, SessionManager, resolveEncryptionKey } from '../services/auth';
@@ -40,6 +42,7 @@ import type { SessionRecord } from '../services/auth';
 import {
   GitHubClient,
   GitHubError,
+  gitBlobSha,
   mapGitHubError,
   isValidOwnerRepo,
 } from '../services/github';
@@ -234,6 +237,97 @@ function pageCommitMessage(pagePath: string): string {
 /** Builds the commit message for an image upload. */
 function imageCommitMessage(imagePath: string): string {
   return `CMS: Uploaded ${imagePath}`;
+}
+
+/**
+ * Plans and performs an image upload against one ref's tree (audit
+ * 2026-12-14, D4): an upload NEVER overwrites a different image.
+ *
+ * Decision table for the requested `images/<name>` path in that tree:
+ *  - absent → upload there (a create-PUT, no sha);
+ *  - present with the SAME blob sha as the uploaded bytes → nothing to do:
+ *    answer with the existing asset, no upload, no commit;
+ *  - present with a DIFFERENT sha → a different photo lives there; upload
+ *    to `images/<base>-<n>.<ext>` with the smallest n ≥ 2 absent in the
+ *    tree.
+ *
+ * A 422 on the PUT means the chosen path appeared between the tree read
+ * and the write (two same-named files in one save): retry with the next
+ * free suffix, at most three attempts, then surface the error.
+ *
+ * Returns the uploaded asset plus `committed` (false for the identical
+ * case, so review mode can skip refreshing the pull request).
+ */
+async function uploadImageToRef(
+  client: GitHubClient,
+  owner: string,
+  repo: string,
+  imagePath: string,
+  fileName: string,
+  bytes: Uint8Array,
+  mimeType: string,
+  ref: string | null,
+): Promise<{ image: ImageAsset; committed: boolean }> {
+  // Today's tree lookup and error narrowing: a truncated tree propagates
+  // (repo-size error), and a missing tree (empty repository, first upload
+  // on a fresh branch) is non-fatal — nothing can collide.
+  let tree: Awaited<ReturnType<GitHubClient['listTree']>> = [];
+  try {
+    tree = await client.listTree(owner, repo, ref ?? 'HEAD');
+  } catch (error) {
+    if (error instanceof TreeTruncatedError) throw error;
+    if (!(error instanceof GitHubError && error.status === 404)) throw error;
+  }
+  const taken = new Set(tree.filter((item) => item.type === 'blob').map((item) => item.path));
+  const existing = taken.has(imagePath)
+    ? tree.find((item) => item.type === 'blob' && item.path === imagePath)!
+    : null;
+
+  if (existing && existing.sha === (await gitBlobSha(bytes))) {
+    return {
+      image: {
+        path: existing.path,
+        name: fileName,
+        size: existing.size ?? bytes.byteLength,
+        mimeType,
+        sha: existing.sha,
+        updatedAt: null,
+      },
+      committed: false,
+    };
+  }
+
+  // The suffix to try, or null for the plain requested path. On a collision
+  // (422 race) each retry moves to the next free number.
+  let suffix: number | null = null;
+  if (existing) {
+    let n = 2;
+    while (taken.has(`images/${suffixedImageName(fileName, n)}`)) n += 1;
+    suffix = n;
+  }
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const target = suffix == null ? imagePath : `images/${suffixedImageName(fileName, suffix)}`;
+    try {
+      const image = await client.uploadImage(
+        owner,
+        repo,
+        target,
+        bytes,
+        mimeType,
+        imageCommitMessage(target),
+        null,
+        ref ?? undefined,
+      );
+      return { image, committed: true };
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 422 && attempt < 2) {
+        suffix = (suffix ?? 1) + 1;
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new GitHubError(422, 'upload path collision');
 }
 
 /**
@@ -906,14 +1000,14 @@ export const repositoryRoutes = {
           const resolved = await direct(decodeSegment(owner), decodeSegment(repo));
           if (resolved instanceof Response) return resolved;
           if (resolved) {
-            const { deploymentId } = await resolved.store.uploadImage(
+            const { deploymentId, path: writtenPath } = await resolved.store.uploadImage(
               imagePath,
               bytes,
               imageCommitMessage(imagePath),
             );
             const image: ImageAsset = {
-              path: imagePath,
-              name: safeName,
+              path: writtenPath,
+              name: basename(writtenPath),
               size: bytes.byteLength,
               mimeType,
               sha: deploymentId,
@@ -942,42 +1036,29 @@ export const repositoryRoutes = {
               decodeSegment(repo),
               review.clientId,
             );
-            let existingSha: string | null = null;
-            try {
-              const tree = await client.listTree(
-                decodeSegment(owner),
-                decodeSegment(repo),
-                branch,
-              );
-              existingSha =
-                tree.find((item) => item.type === 'blob' && item.path === imagePath)?.sha ?? null;
-            } catch (error) {
-              // Expected only: the truncated-tree signal (propagates as the
-              // repo-size error) and the branch-has-no-tree 404 (first upload
-              // → create path). Anything else must surface, not degrade to a
-              // create-PUT → 422 → opaque 502 (audit 2026-11-15).
-              if (error instanceof TreeTruncatedError) throw error;
-              if (!(error instanceof GitHubError && error.status === 404)) throw error;
-            }
-
-            const image = await client.uploadImage(
-              decodeSegment(owner),
-              decodeSegment(repo),
-              imagePath,
-              bytes,
-              mimeType,
-              imageCommitMessage(imagePath),
-              existingSha,
-              branch,
-            );
-            const prUrl = await ensureReviewPullRequest(
+            const { image, committed } = await uploadImageToRef(
               client,
               decodeSegment(owner),
               decodeSegment(repo),
-              review.clientId,
-              review.label,
-              openPr,
+              imagePath,
+              safeName,
+              bytes,
+              mimeType,
+              branch,
             );
+            // Identical content uploaded nothing: the branch carries no new
+            // commit, so there is nothing to surface in a pull request. An
+            // already-open PR keeps its URL.
+            const prUrl = committed
+              ? await ensureReviewPullRequest(
+                  client,
+                  decodeSegment(owner),
+                  decodeSegment(repo),
+                  review.clientId,
+                  review.label,
+                  openPr,
+                )
+              : (openPr?.html_url ?? null);
             return json(
               { success: true, image, error: null, pendingApproval: true, prUrl },
               201,
@@ -991,32 +1072,17 @@ export const repositoryRoutes = {
           }
         }
 
-        // A re-upload with the same filename must REPLACE the blob: look up
-        // the current sha from the default-branch tree so the contents PUT
-        // becomes an update instead of a 422 "sha was not provided". A
-        // missing tree (empty repo, first upload) is non-fatal; a truncated
-        // tree propagates so the caller sees the repo-size error instead of
-        // an opaque 422→502.
-        let existingSha: string | null = null;
-        try {
-          const tree = await client.listTree(decodeSegment(owner), decodeSegment(repo), 'HEAD');
-          existingSha =
-            tree.find((item) => item.type === 'blob' && item.path === imagePath)?.sha ?? null;
-        } catch (error) {
-          // Same narrowing as the review-mode path above: only the truncated
-          // tree and the empty-repository 404 are expected here.
-          if (error instanceof TreeTruncatedError) throw error;
-          if (!(error instanceof GitHubError && error.status === 404)) throw error;
-        }
-
-        const image = await client.uploadImage(
+        // Default branch: the same never-overwrite planning against the
+        // HEAD tree (see uploadImageToRef for the decision table).
+        const { image } = await uploadImageToRef(
+          client,
           decodeSegment(owner),
           decodeSegment(repo),
           imagePath,
+          safeName,
           bytes,
           mimeType,
-          imageCommitMessage(imagePath),
-          existingSha,
+          null,
         );
 
         return json({ success: true, image, error: null }, 201);
