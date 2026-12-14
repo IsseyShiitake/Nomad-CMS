@@ -1,21 +1,23 @@
 /**
- * Tests for the publish hook.
+ * Tests for the publish hook (audit 2026-12-14).
  *
- * Verifies the lifecycle: a successful publish call followed by polling to
- * the settled success state with the live URL surfaced; a failed publish
- * (token rejected) mapping to the failed phase with a reconnect hint; and
- * the idle seeding of the live URL from resolved links.
+ * The cycle tracks the deployments the publish actually started, by id:
+ * it settles only when every started deployment reports a settled state —
+ * never when an OLDER deployment of the same project happens to be live.
+ * Trigger-time failures are kept in the state even when other platforms
+ * succeeded; a platform-token 401 ends the cycle at once; a run that never
+ * appears settles as a timeout.
  */
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClientError, getDeployStatus, publishRepository } from '@/api';
-import type { DeployLink } from '@cms/shared';
+import { ApiClientError, getDeployRun, publishRepository } from '@/api';
+import type { DeployLink, PublishRun } from '@cms/shared';
 import type { PublishOutcome } from '@/api';
 import { usePublish } from './index';
 vi.mock('@/api', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   publishRepository: vi.fn(),
-  getDeployStatus: vi.fn(),
+  getDeployRun: vi.fn(),
 }));
 
 const LINKS: DeployLink[] = [
@@ -23,10 +25,21 @@ const LINKS: DeployLink[] = [
     platform: 'cloudflare',
     projectName: 'site',
     mode: 'git',
-    url: 'https://site.pages.dev',
-    latest: { id: 'd1', state: 'success', url: 'https://site.pages.dev', message: null, createdAt: null },
+    url: 'https://old-site.pages.dev',
+    // An OLDER successful deployment of the same project — the old poll
+    // mistook this for the new build.
+    latest: { id: 'd1', state: 'success', url: 'https://old-site.pages.dev', message: null, createdAt: null },
   },
 ];
+
+/** A run answer for the deployment this publish started. */
+function run(state: PublishRun['deployments'][number]['state'], url: string | null = null): PublishRun {
+  return {
+    startedAt: '2026-12-14T00:00:00Z',
+    deployments: [{ platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state, url }],
+    failures: [],
+  };
+}
 
 /**
  * Probe component that hands the hook's controls to the test on every
@@ -45,90 +58,129 @@ function mountProbe(): () => ReturnType<typeof usePublish> {
   return () => current;
 }
 
-describe('usePublish', () => {
+describe('usePublish run tracking (audit 2026-12-14)', () => {
   beforeEach(() => {
     vi.mocked(publishRepository).mockReset();
-    vi.mocked(getDeployStatus).mockReset();
+    vi.mocked(getDeployRun).mockReset();
+    vi.mocked(publishRepository).mockResolvedValue({
+      deployments: [{ platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state: 'queued' }],
+      failures: [],
+    } as PublishOutcome);
   });
 
   afterEach(() => {
     cleanup();
   });
 
-  it('publishes and polls to a settled success with the live URL', async () => {
-    vi.mocked(publishRepository).mockResolvedValue({
-      deployments: [{ platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state: 'queued' }],
-      failures: [],
-    } as PublishOutcome);
-    vi.mocked(getDeployStatus).mockResolvedValue([
-      {
-        platform: 'cloudflare',
-        projectName: 'site',
-        latest: { id: 'd2', state: 'success', url: 'https://site.pages.dev', message: null, createdAt: null },
-      },
-    ]);
+  it('(a) stays busy while the started deployment is queued or building, whatever older deployments report', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getDeployRun).mockResolvedValue(run('building'));
+
+      const controls = mountProbe();
+      await act(async () => {
+        const pending = controls().publish();
+        // Two full poll intervals — the cycle must still be busy.
+        await vi.advanceTimersByTimeAsync(10_000);
+        await pending;
+      });
+
+      expect(controls().state.isBusy).toBe(true);
+      expect(controls().state.phase).not.toBe('done');
+      // The chip-level state is the started deployment's, not the older
+      // successful one from the links.
+      expect(controls().state.deployments).toEqual([
+        {
+          platform: 'cloudflare',
+          projectName: 'site',
+          deploymentId: 'd2',
+          state: 'building',
+          url: null,
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('(b) settles done when every started deployment succeeds, with the new deployment\'s url', async () => {
+    vi.mocked(getDeployRun).mockResolvedValue(run('success', 'https://new-site.pages.dev'));
 
     const controls = mountProbe();
-
     await act(async () => {
       await controls().publish();
     });
 
-    expect(publishRepository).toHaveBeenCalledWith('octocat', 'site');
-    expect(getDeployStatus).toHaveBeenCalled();
     expect(controls().state.phase).toBe('done');
-    expect(controls().state.url).toBe('https://site.pages.dev');
+    expect(controls().state.url).toBe('https://new-site.pages.dev');
     expect(controls().state.isBusy).toBe(false);
   });
 
-  it('maps a rejected platform token to the failed phase with a hint', async () => {
-    vi.mocked(publishRepository).mockRejectedValue(
-      new ApiClientError(401, 'platform_token_invalid', 'unauthorized'),
-    );
+  it('(c) settles failed when one started deployment errors', async () => {
+    vi.mocked(getDeployRun).mockResolvedValue(run('error'));
 
     const controls = mountProbe();
-
     await act(async () => {
       await controls().publish();
     });
 
     expect(controls().state.phase).toBe('failed');
-    expect(controls().state.error).toBe('platform_token_invalid');
-    expect(getDeployStatus).not.toHaveBeenCalled();
+    expect(controls().state.error).toBe('deployment_failed');
+    expect(controls().state.isBusy).toBe(false);
   });
 
-  it('seeds the live URL from resolved links while idle', async () => {
+  it('(d) keeps trigger-time failures in the state even when the other platforms succeed', async () => {
+    vi.mocked(publishRepository).mockResolvedValue({
+      deployments: [{ platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state: 'queued' }],
+      failures: [{ platform: 'vercel', error: 'platform unreachable' }],
+    } as PublishOutcome);
+    vi.mocked(getDeployRun).mockResolvedValue(run('success', 'https://new-site.pages.dev'));
+
     const controls = mountProbe();
-    await act(async () => {});
+    await act(async () => {
+      await controls().publish();
+    });
 
-    expect(controls().state.phase).toBe('idle');
-    expect(controls().state.url).toBe('https://site.pages.dev');
+    expect(controls().state.phase).toBe('done');
+    expect(controls().state.failures).toEqual([{ platform: 'vercel', error: 'platform unreachable' }]);
   });
 
-  it('settles on the timeout phase (not a busy-looking building state)', async () => {
-    // The poll clock starts before the first poll; one tick of the fake
-    // clock past the 5-minute budget lands the cycle in 'timeout' without
-    // ever reaching a settled deployment.
+  it('(e) ends the cycle at once on a platform-token 401 and never polls again', async () => {
     vi.useFakeTimers();
     try {
-      vi.mocked(publishRepository).mockResolvedValue({
-        deployments: [{ platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state: 'queued' }],
-        failures: [],
-      } as PublishOutcome);
-      vi.mocked(getDeployStatus).mockResolvedValue([
-        {
-          platform: 'cloudflare',
-          projectName: 'site',
-          latest: { id: 'd2', state: 'building', url: null, message: null, createdAt: null },
-        },
-      ]);
+      vi.mocked(getDeployRun).mockRejectedValue(
+        new ApiClientError(401, 'platform_token_invalid', 'unauthorized'),
+      );
 
       const controls = mountProbe();
       await act(async () => {
         const pending = controls().publish();
-        // Advance past POLL_TIMEOUT_MS plus one poll interval: the poll at
-        // the 5-minute boundary itself is not yet "past" the budget, the
-        // next one (5s later) settles the cycle in 'timeout'.
+        await vi.advanceTimersByTimeAsync(5_000);
+        await pending;
+      });
+
+      expect(controls().state.phase).toBe('failed');
+      expect(controls().state.error).toBe('platform_token_invalid');
+      expect(controls().state.isBusy).toBe(false);
+
+      const calls = vi.mocked(getDeployRun).mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(vi.mocked(getDeployRun).mock.calls.length).toBe(calls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('(f) settles on the timeout phase when no run appears within five minutes', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(getDeployRun).mockResolvedValue(null);
+
+      const controls = mountProbe();
+      await act(async () => {
+        const pending = controls().publish();
         await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10_000);
         await pending;
       });
@@ -138,5 +190,28 @@ describe('usePublish', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('maps a rejected platform token at trigger time to the failed phase with a hint', async () => {
+    vi.mocked(publishRepository).mockRejectedValue(
+      new ApiClientError(401, 'platform_token_invalid', 'unauthorized'),
+    );
+
+    const controls = mountProbe();
+    await act(async () => {
+      await controls().publish();
+    });
+
+    expect(controls().state.phase).toBe('failed');
+    expect(controls().state.error).toBe('platform_token_invalid');
+    expect(getDeployRun).not.toHaveBeenCalled();
+  });
+
+  it('seeds the live URL from resolved links while idle', async () => {
+    const controls = mountProbe();
+    await act(async () => {});
+
+    expect(controls().state.phase).toBe('idle');
+    expect(controls().state.url).toBe('https://old-site.pages.dev');
   });
 });

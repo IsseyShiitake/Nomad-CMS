@@ -36,14 +36,24 @@ export function PublishPanel({ owner, repo }: { owner: string; repo: string }) {
   }, [load]);
 
   // After a publish cycle settles (done, failed, or the poll timed out),
-  // hold the outcome for a moment, then return the chips to their own
-  // per-project latest state.
+  // reload the links FIRST so the chips reflect the new deployments when
+  // the panel returns to idle, THEN hold the outcome for a moment (audit
+  // 2026-12-14: the old code reset after four seconds without reloading,
+  // so the chips fell back to the state from before the publish).
   useEffect(() => {
     if (state.phase === 'done' || state.phase === 'failed' || state.phase === 'timeout') {
-      const timer = setTimeout(reset, 4000);
-      return () => clearTimeout(timer);
+      let cancelled = false;
+      let timer: number | undefined;
+      void (async () => {
+        await load();
+        if (!cancelled) timer = window.setTimeout(reset, 4000);
+      })();
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
     }
-  }, [state.phase, reset]);
+  }, [state.phase, reset, load]);
 
   if (loadFailed) return null; // hosting is optional; never block the page list
   if (links === null) return null;
@@ -57,6 +67,8 @@ export function PublishPanel({ owner, repo }: { owner: string; repo: string }) {
         return m.deploy.stateBuilding;
       case 'timeout':
         return m.deploy.stateTimeout;
+      case 'unknown':
+        return m.deploy.stateUnknown;
       case 'success':
       case 'done':
         return m.deploy.stateSuccess;
@@ -71,14 +83,28 @@ export function PublishPanel({ owner, repo }: { owner: string; repo: string }) {
   };
 
 
-  /** One platform chip with its latest deployment state. While a publish
-   * cycle runs, the first chip reflects the cycle; otherwise each chip
-   * shows its own latest deployment. */
-  const platformChip = (link: DeployLink, index: number): JSX.Element => {
-    const cycleActive = index === 0 && state.phase !== 'idle';
-    const phase = cycleActive ? state.phase : (link.latest?.state ?? 'idle');
-    const isLive = phase === 'success' || phase === 'done';
-    const url = cycleActive && state.url ? state.url : (link.latest?.url ?? link.url);
+  /** One platform chip. During a cycle each platform follows the deployment
+   * THIS publish started for it (audit 2026-12-14); a platform that did not
+   * publish shows its trigger failure; outside a cycle each chip shows its
+   * own latest deployment. */
+  const platformChip = (link: DeployLink): JSX.Element => {
+    const runDeployment =
+      state.deployments?.find(
+        (deployment) =>
+          deployment.platform === link.platform && deployment.projectName === link.projectName,
+      ) ?? null;
+    const failure = state.failures?.find((entry) => entry.platform === link.platform) ?? null;
+    const cycleActive = state.phase !== 'idle' && (runDeployment !== null || failure !== null);
+    const phase = cycleActive
+      ? runDeployment
+        ? runDeployment.state
+        : 'error' // linked, but this publish never started it: a failure
+      : (link.latest?.state ?? 'idle');
+    const isLive = phase === 'success';
+    const url =
+      cycleActive && runDeployment?.url
+        ? runDeployment.url
+        : (link.latest?.url ?? link.url);
     return (
       <li className={`publish-chip publish-chip--${isLive ? 'live' : phase}`} key={`${link.platform}-${link.projectName}`}>
         <span className="publish-chip__name">
@@ -119,6 +145,21 @@ export function PublishPanel({ owner, repo }: { owner: string; repo: string }) {
         >
           {state.isBusy ? m.deploy.publishing : m.deploy.publish}
         </button>
+      )}
+      {state.failures && state.failures.length > 0 && (
+        <ul className="publish-panel__failures">
+          {state.failures.map((entry) => (
+            <li className="page-status" key={`${entry.platform}-${entry.error}`}>
+              {entry.platform === 'cloudflare'
+                ? m.deploy.platformCloudflare
+                : entry.platform === 'vercel'
+                  ? m.deploy.platformVercel
+                  : entry.platform}
+              {': '}
+              {entry.error}
+            </li>
+          ))}
+        </ul>
       )}
       {state.phase === 'failed' && state.error && (
         <p className="page-status publish-panel__error">{describePublishError(state.error, m)}</p>

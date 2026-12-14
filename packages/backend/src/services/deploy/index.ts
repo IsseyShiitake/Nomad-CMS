@@ -19,6 +19,12 @@ export type { PlatformClients } from './refresh';
 export type { ConnectionRecord } from './connections';
 export { triggerProductionDeploy } from './publish';
 export type { ProductionDeployOutcome } from './publish';
+export {
+  PUBLISH_RUN_TTL_SECONDS,
+  publishRunKey,
+  readPublishRun,
+  recordPublishRun,
+} from './run';
 
 /** Fallback used when an error is not a recognized platform error. */
 export interface DeployErrorFallback {

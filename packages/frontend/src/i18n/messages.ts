@@ -255,11 +255,13 @@ export interface Messages {
     stateError: string;
     stateTimeout: string;
     stateIdle: string;
+    stateUnknown: string;
     liveAt: string;
     notLinked: string;
     platformTokenRejected: string;
     deploymentFailed: string;
     autoPublished: string;
+    autoPublishIncomplete: string;
   };
   client: {
     myPagesTitle: string;
@@ -569,11 +571,14 @@ export const en: Messages = {
     stateError: 'Deployment failed',
     stateTimeout: 'Still building — check the live site in a moment',
     stateIdle: 'Idle',
+    stateUnknown: 'State unknown — still watching',
     liveAt: 'Live at {url}',
     notLinked: 'No hosting platform is linked to this repository yet.',
     platformTokenRejected: 'A hosting platform rejected its token. Reconnect it in Settings.',
     deploymentFailed: 'The deployment failed on the hosting platform.',
     autoPublished: 'Saved. Publishing to the linked hosting platforms…',
+    autoPublishIncomplete:
+      'Publishing did not finish — check the pages list for the deployment state.',
   },
   client: {
     myPagesTitle: 'My pages',
@@ -930,9 +935,12 @@ export const fr: Messages = {
     platformTokenRejected: "Une plateforme d'hébergement a rejeté son jeton. Reconnectez-la dans les paramètres.",
     deploymentFailed: 'Le déploiement a échoué sur la plateforme d’hébergement.',
     autoPublished: 'Enregistré. Publication vers les plateformes reliées…',
+    autoPublishIncomplete:
+      'La publication ne s\u2019est pas terminée — consultez la liste des pages pour l\u2019état du déploiement.',
     stateError: 'Échec du déploiement',
     stateTimeout: 'Toujours en construction — vérifiez le site dans un instant',
     stateIdle: 'Inactif',
+    stateUnknown: "État inconnu — l'observation continue",
     liveAt: 'En ligne sur {url}',
     notLinked: 'Aucune plateforme d’hébergement n’est encore reliée à ce dépôt.',
   },

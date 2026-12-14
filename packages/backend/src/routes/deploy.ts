@@ -11,7 +11,7 @@
  *   GET    /projects             — list platform projects (admin)
  *   GET    /links/:owner/:repo   — platform projects linked to one repository
  *   POST   /links/:owner/:repo/publish — trigger production deployments (admin)
- *   GET    /links/:owner/:repo/status  — latest deployment summaries (admin)
+ *   GET    /links/:owner/:repo/run     — the recorded publish run with live states
  *
  * Security model (matches the GitHub proxy):
  *  - Platform API tokens live only in KV, AES-GCM encrypted, keyed by the
@@ -26,6 +26,7 @@ import type {
   DeployLink,
   DeployPlatform,
   DeployProject,
+  PublishRun,
   RepoRef,
   SessionKind,
 } from '@cms/shared';
@@ -40,6 +41,8 @@ import {
   mapDeployError,
   runWithConnection,
   triggerProductionDeploy,
+  publishRunKey,
+  readPublishRun,
 } from '../services/deploy';
 import type { DeployErrorFallback } from '../services/deploy';
 import { PlatformError } from '../services/deploy';
@@ -81,7 +84,7 @@ async function resolveSession(
   if (!session) return null;
   // Trust-boundary re-check, one shared rule (audit 2026-11-15; hardened
   // 2026-12-14, D3): a revoked, deleted or reset access loses deploy-route
-  // reads too — links/status for its locked repo are repository data. A
+  // reads too — links/run for its locked repo are repository data. A
   // legacy client session without a clientId is signed out — fail closed.
   if ((session.kind ?? 'admin') === 'client') {
     const live = await resolveLiveClientRecord(
@@ -277,8 +280,8 @@ export const deployRoutes = {
     if (!connectionOwner) {
       // Legacy client session — resolvable answer, just always empty.
       if (segments.length === 3 && request.method === 'GET') return json([]);
-      if (segments.length === 4 && segments[3] === 'status' && request.method === 'GET') {
-        return json([]);
+      if (segments.length === 4 && segments[3] === 'run' && request.method === 'GET') {
+        return json(null);
       }
       return jsonError('forbidden', 'This account cannot publish', 403);
     }
@@ -295,7 +298,13 @@ export const deployRoutes = {
             (cloudflare ?? vercel!).listProjects(),
           );
           for (const project of projects) {
-            if (project.repo === `${owner}/${repo}`) {
+            // GitHub logins and repo names are case-insensitive — the
+            // platform may store either side in any case; compare
+            // lower-cased like the repo lock does (audit 2026-12-14).
+            if (
+              project.repo !== null &&
+              project.repo.toLowerCase() === `${owner}/${repo}`.toLowerCase()
+            ) {
               links.push({
                 platform,
                 projectName: project.name,
@@ -368,22 +377,62 @@ export const deployRoutes = {
       return json({ deployments: outcome.deployments, failures: outcome.failures });
     }
 
-    // GET /links/:owner/:repo/status — per-platform latest deployment state.
-    if (segments.length === 4 && segments[3] === 'status' && request.method === 'GET') {
-      const { links, errors } = await resolveLinks();
-      if (links.length === 0 && errors.length > 0) {
-        return mapDeployError(errors[0], DEPLOY_FALLBACK);
+    // GET /links/:owner/:repo/run — the recorded publish run with live
+    // states (audit 2026-12-14). Each recorded deployment is fetched BY ID —
+    // a project listing would report the previous build as live while the
+    // new one is still queued. Only deployments the Worker itself recorded
+    // are ever queried; access matches the other repo-scoped routes (an
+    // admin, or the client locked to this repository).
+    if (segments.length === 4 && segments[3] === 'run' && request.method === 'GET') {
+      const record = await readPublishRun(
+        ctx.env,
+        publishRunKey(connectionOwner, owner, repo),
+      );
+      if (!record) return json(null);
+      const deployments: PublishRun['deployments'] = [];
+      /** Platforms whose token was already marked invalid this request. */
+      const invalidated = new Set<DeployPlatform>();
+      for (const entry of record.deployments) {
+        const connection = await store.get(connectionOwner, entry.platform);
+        if (!connection) {
+          // The connection was deleted after the publish: the deployment's
+          // state can no longer be fetched.
+          deployments.push({ ...entry, state: 'unknown', url: null });
+          continue;
+        }
+        try {
+          const summary = await runWithConnection(
+            ctx.env,
+            store,
+            connection,
+            ({ cloudflare, vercel }) =>
+              cloudflare
+                ? cloudflare.getDeployment(entry.projectName, entry.deploymentId)
+                : vercel!.getDeployment(entry.deploymentId),
+          );
+          deployments.push({ ...entry, state: summary.state, url: summary.url });
+        } catch (error) {
+          if (error instanceof PlatformError && (error.status === 401 || error.status === 403)) {
+            // The caller stops on this answer; mark the token invalid once
+            // per platform even when several recorded deployments share it.
+            if (!invalidated.has(entry.platform)) {
+              invalidated.add(entry.platform);
+              await store
+                .touch(connectionOwner, entry.platform, { tokenInvalid: true })
+                .catch(() => {});
+            }
+            return mapDeployError(error, DEPLOY_FALLBACK);
+          }
+          // Transient fetch failure: unknown state, the cycle keeps polling.
+          deployments.push({ ...entry, state: 'unknown', url: null });
+        }
       }
-      const statuses: Array<{
-        platform: DeployPlatform;
-        projectName: string;
-        latest: DeployLink['latest'];
-      }> = links.map((link) => ({
-        platform: link.platform,
-        projectName: link.projectName,
-        latest: link.latest,
-      }));
-      return json(statuses);
+      const run: PublishRun = {
+        startedAt: record.startedAt,
+        deployments,
+        failures: record.failures,
+      };
+      return json(run);
     }
 
     return jsonError('not_found', 'Deploy route not found', 404);

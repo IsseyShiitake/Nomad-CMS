@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiClientError, publishRepository, getDeployStatus } from '@/api';
-import type { DeployLink, DeployState } from '@cms/shared';
+import { ApiClientError, publishRepository, getDeployRun } from '@/api';
+import type { DeployLink, DeployState, PublishFailure, PublishRun } from '@cms/shared';
 
 /**
  * Publish pipeline for one repository.
  *
- * Trigger production deployments on every linked platform project and poll
- * the deployment state until it settles (success/error) or the timeout
+ * Trigger production deployments on every linked platform project, then poll
+ * the recorded run — the deployments THIS publish started, by id — until
+ * every one of them settles (success/error/canceled) or the timeout
  * elapses. Unmount-safe: polling stops when the consumer unmounts and late
  * trigger responses are ignored.
+ *
+ * The old cycle polled each project's LATEST deployment: while the new
+ * build was queued, the first poll saw the previous success and showed the
+ * old address as live (audit 2026-12-14). Trigger-time failures are kept in
+ * the state and rendered even when the other platforms succeeded.
  */
 
 /** The tracked state of one publishing cycle. */
@@ -31,27 +37,33 @@ export interface PublishState {
   error: string | null;
   /** True while a publish call or poll is in flight. */
   isBusy: boolean;
+  /** Live per-deployment states of the run (null outside a cycle). */
+  deployments: PublishRun['deployments'] | null;
+  /** Trigger-time failures — kept even when other platforms succeeded. */
+  failures: PublishFailure[] | null;
 }
 
 /** Idle state constant shared by every reset path. */
-const IDLE: PublishState = { phase: 'idle', url: null, error: null, isBusy: false };
+const IDLE: PublishState = {
+  phase: 'idle',
+  url: null,
+  error: null,
+  isBusy: false,
+  deployments: null,
+  failures: null,
+};
 
-/** Poll cadence for deployment state (platforms build for tens of seconds). */
-const POLL_INTERVAL_MS = 5000;
+/** Poll cadence for run states (platforms build for tens of seconds). */
+export const PUBLISH_POLL_INTERVAL_MS = 5000;
 
 /** Give up polling after this long (the platform finishes regardless). */
-const POLL_TIMEOUT_MS = 5 * 60 * 1000;
+export const PUBLISH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Settled deployment states that stop polling. */
-const SETTLED: DeployState[] = ['success', 'error', 'canceled'];
+export const SETTLED_DEPLOY_STATES: DeployState[] = ['success', 'error', 'canceled'];
 
 /**
  * Publish pipeline for one repository.
- *
- * Trigger production deployments on every linked platform project and poll
- * the deployment state until it settles (success/error) or the timeout
- * elapses. Unmount-safe: polling stops when the consumer unmounts and late
- * trigger responses are ignored.
  *
  * Failure reasons are stored as machine codes (or raw passthrough
  * messages); `describePublishError` maps them to localized copy at render.
@@ -82,10 +94,17 @@ export function usePublish(
     if (aliveRef.current) setState(next);
   }, []);
 
-  /** Publishes the repository and polls each linked project's deployment. */
+  /** Publishes the repository and polls the run to settlement. */
   const publish = useCallback(async () => {
     if (!aliveRef.current) return;
-    setStateIfAlive({ phase: 'publishing', url: null, error: null, isBusy: true });
+    setStateIfAlive({
+      phase: 'publishing',
+      url: null,
+      error: null,
+      isBusy: true,
+      deployments: null,
+      failures: null,
+    });
 
     let outcome;
     try {
@@ -95,6 +114,8 @@ export function usePublish(
         phase: 'failed',
         url: null,
         isBusy: false,
+        deployments: null,
+        failures: null,
         // Machine code, not copy: the panel maps it to a localized string.
         error:
           error instanceof ApiClientError && error.code === 'platform_token_invalid'
@@ -111,50 +132,112 @@ export function usePublish(
         phase: 'failed',
         url: null,
         isBusy: false,
+        deployments: null,
+        failures: outcome.failures,
         error: `${outcome.failures[0]!.platform}: ${outcome.failures[0]!.error}`,
       });
       return;
     }
 
+    // Seed the chips with the trigger answer; failures stay in the state
+    // for the whole cycle so a platform that did not publish is always
+    // named, even when the others succeed.
+    setStateIfAlive({
+      phase: 'queued',
+      url: null,
+      error: null,
+      isBusy: true,
+      deployments: outcome.deployments.map((deployment) => ({ ...deployment, url: null })),
+      failures: outcome.failures,
+    });
 
-    // Track the first deployment to a settled state; the live URL comes from
-    // the first linked project once its deployment succeeds.
     const started = Date.now();
     const poll = async (): Promise<void> => {
       if (!aliveRef.current) return;
-      if (Date.now() - started > POLL_TIMEOUT_MS) {
+      if (Date.now() - started > PUBLISH_POLL_TIMEOUT_MS) {
         // Distinct settled phase: the platform keeps building, but the CMS
         // stopped watching — never leave the chip on a busy-looking
         // "building" state forever.
-        setStateIfAlive({ phase: 'timeout', url: null, error: null, isBusy: false });
+        setStateIfAlive({
+          phase: 'timeout',
+          url: null,
+          error: null,
+          isBusy: false,
+          deployments: null,
+          failures: outcome.failures,
+        });
         return;
       }
+      let run: PublishRun | null;
       try {
-        const statuses = await getDeployStatus(owner, repo);
-        const unsettled = statuses.filter(
-          (s) => s.latest && !SETTLED.includes(s.latest.state),
-        );
-        const success = statuses.find((s) => s.latest?.state === 'success');
-        const failure = statuses.find((s) => s.latest?.state === 'error');
-        if (failure && !unsettled.length) {
-          setStateIfAlive({ phase: 'failed', url: failure.latest?.url ?? null, error: 'deployment_failed', isBusy: false });
+        run = await getDeployRun(owner, repo);
+      } catch (error) {
+        // A rejected platform token ends the cycle at once — the panel
+        // tells the admin to reconnect the platform in Settings.
+        if (error instanceof ApiClientError && error.code === 'platform_token_invalid') {
+          setStateIfAlive({
+            phase: 'failed',
+            url: null,
+            error: 'platform_token_invalid',
+            isBusy: false,
+            deployments: null,
+            failures: outcome.failures,
+          });
           return;
         }
-        if (success && !unsettled.length) {
-          setStateIfAlive({ phase: 'done', url: success.latest?.url ?? null, error: null, isBusy: false });
+        // Transient polling failure: keep waiting rather than failing the
+        // cycle.
+        timerRef.current = window.setTimeout(poll, PUBLISH_POLL_INTERVAL_MS);
+        return;
+      }
+      if (run == null) {
+        // The run record has not landed (or expired): keep polling.
+        timerRef.current = window.setTimeout(poll, PUBLISH_POLL_INTERVAL_MS);
+        return;
+      }
+      // Settle only when EVERY started deployment reports a settled state —
+      // an older successful deployment of the same project must never read
+      // as the new build being live.
+      const unsettled = run.deployments.filter(
+        (deployment) => !SETTLED_DEPLOY_STATES.includes(deployment.state),
+      );
+      if (unsettled.length === 0) {
+        const live = run.deployments.find((deployment) => deployment.state === 'success') ?? null;
+        const failed = run.deployments.some(
+          (deployment) => deployment.state === 'error' || deployment.state === 'canceled',
+        );
+        if (failed || !live) {
+          setStateIfAlive({
+            phase: 'failed',
+            url: live?.url ?? null,
+            error: 'deployment_failed',
+            isBusy: false,
+            deployments: run.deployments,
+            failures: outcome.failures,
+          });
           return;
         }
         setStateIfAlive({
-          phase: unsettled.some((s) => s.latest?.state === 'building') ? 'building' : 'queued',
-          url: success?.latest?.url ?? null,
+          phase: 'done',
+          url: live.url,
           error: null,
-          isBusy: true,
+          isBusy: false,
+          deployments: run.deployments,
+          failures: outcome.failures,
         });
-        timerRef.current = window.setTimeout(poll, POLL_INTERVAL_MS);
-      } catch {
-        // Transient polling failure: keep waiting rather than failing the cycle.
-        timerRef.current = window.setTimeout(poll, POLL_INTERVAL_MS);
+        return;
       }
+      setStateIfAlive({
+        phase: unsettled.some((deployment) => deployment.state === 'building')
+          ? 'building'
+          : 'queued',
+        url: run.deployments.find((deployment) => deployment.state === 'success')?.url ?? null,
+        error: null,
+        isBusy: true,
+        deployments: run.deployments,
+        failures: outcome.failures,
+      });
+      timerRef.current = window.setTimeout(poll, PUBLISH_POLL_INTERVAL_MS);
     };
     await poll();
   }, [owner, repo, setStateIfAlive]);
