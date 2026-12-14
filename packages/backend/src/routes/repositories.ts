@@ -140,11 +140,10 @@ async function resolveReviewMode(
  * Prepares the review branch for an approval-mode write. Returns the branch
  * name and the already-open pull request (null when none).
  *
- * The returned PR is a pre-commit snapshot only: the save route re-reads it
- * after the commit lands (audit 2026-12-14) because an approval or rejection
- * may have closed it mid-save — a stale or dead PR must never be handed back
- * as pending. The upload route, which does not race the same way, still
- * passes it to ensureReviewPullRequest as a short-circuit.
+ * The returned PR is a pre-commit snapshot only: both the save route and
+ * the upload route re-read it after their commit lands (audit 2026-12-14)
+ * because an approval or rejection may have closed it mid-write — a stale
+ * or dead PR must never be handed back as pending.
  *
  * Lifecycle: when no pull request is open for the branch, the branch is
  * deleted (when present) and re-created from the current default-branch HEAD —
@@ -1093,19 +1092,38 @@ export const repositoryRoutes = {
               mimeType,
               branch,
             );
-            // Identical content uploaded nothing: the branch carries no new
-            // commit, so there is nothing to surface in a pull request. An
-            // already-open PR keeps its URL.
-            const prUrl = committed
-              ? await ensureReviewPullRequest(
-                  client,
-                  decodeSegment(owner),
-                  decodeSegment(repo),
-                  review.clientId,
-                  review.label,
-                  openPr,
-                )
-              : (openPr?.html_url ?? null);
+            // Audit 2026-12-14: the PR read before the upload may have been
+            // merged or rejected while the blob was in flight — the same
+            // race the save route closes. Re-read once the commit landed:
+            // a dead PR must never be handed back as pending. An
+            // identical-content upload (no commit) keeps the old PR's URL
+            // — nothing new raced. A first upload (no open PR before)
+            // proceeds to PR creation as before.
+            let prUrl: string | null;
+            if (committed) {
+              const stillOpen = await client.findOpenPullRequest(
+                decodeSegment(owner),
+                decodeSegment(repo),
+                branch,
+              );
+              if (openPr && !stillOpen) {
+                return jsonError(
+                  'review_closed',
+                  'This change was already reviewed while you were saving. Save again to submit it anew.',
+                  409,
+                );
+              }
+              prUrl = await ensureReviewPullRequest(
+                client,
+                decodeSegment(owner),
+                decodeSegment(repo),
+                review.clientId,
+                review.label,
+                stillOpen,
+              );
+            } else {
+              prUrl = openPr?.html_url ?? null;
+            }
             return json(
               { success: true, image, error: null, pendingApproval: true, prUrl },
               201,

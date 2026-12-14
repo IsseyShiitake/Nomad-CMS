@@ -865,6 +865,28 @@ describe('session purge on every route family (audit 2026-11-15)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('rejects a legacy client session without clientId with 401 (audit 2026-12-14, D3)', async () => {
+    // Fail-closed per family: the shared rule signs legacy sessions out on
+    // repository reads too, before any GitHub call.
+    const sessions = new SessionManager(kv, KEY);
+    const legacy = await sessions.createClientSession(
+      'ghp_dead-admin-token',
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      undefined,
+    );
+    const response = await repositoryRoutes.handle(
+      '/octocat/site/pages/index.html',
+      new Request('http://localhost/api/repositories/octocat/site/pages/index.html', {
+        headers: { Cookie: `__Host-cms_session=${legacy}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(401);
+  });
+
   it('purges the session when a review route reports the token invalid', async () => {
     // The queue listing swallows per-repo failures (one dead repo must not
     // hide the rest), so exercise the merge action, which maps the upstream
@@ -1518,5 +1540,77 @@ describe('review-mode save vs merge race (audit 2026-12-14)', () => {
     const text = JSON.stringify(body);
     // The dead PR's URL is never handed back as pending.
     expect(text).not.toContain('pull/7');
+  });
+
+  it('review-mode upload: answers 409 review_closed when the PR is gone by the time the upload lands', async () => {
+    // Same race through the IMAGE upload route: branch preparation reads
+    // the open PR, the blob commit lands, and the admin's approval closes
+    // the PR in between — the second lookup answers none.
+    let pullLookups = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/pulls?') && method === 'GET') {
+          pullLookups += 1;
+          return new Response(
+            pullLookups === 1
+              ? JSON.stringify([
+                  {
+                    number: 7,
+                    html_url: 'https://github.com/octocat/site/pull/7',
+                    head: { ref: 'cms/acme-corp' },
+                    base: { ref: 'main' },
+                    state: 'open',
+                  },
+                ])
+              : '[]',
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/branches/') && method === 'GET') {
+          return new Response(JSON.stringify({ commit: { sha: 'branch-sha' } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/git/trees/') && method === 'GET') {
+          return new Response(JSON.stringify({ sha: 'tree-sha', tree: [], truncated: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (method === 'PUT' && url.includes('/contents/')) {
+          return new Response(
+            JSON.stringify({
+              content: { path: 'images/pic.png', name: 'pic.png', sha: 'blob-sha', size: 4 },
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{"message":"unmocked"}', { status: 500 });
+      }),
+    );
+
+    const response = await repositoryRoutes.handle(
+      '/octocat/site/images',
+      new Request('http://localhost/api/repositories/octocat/site/images', {
+        method: 'POST',
+        headers: {
+          Cookie: `__Host-cms_session=${clientSession}`,
+          'X-CSRF-Token': 'test',
+          'Content-Type': 'multipart/form-data; boundary=x',
+        },
+        body: formDataWithPng(new Uint8Array([137, 80, 78, 71])),
+      }),
+      ctx,
+    );
+
+    expect(response.status).toBe(409);
+    const body = await errorBody(response);
+    expect(body.error?.code).toBe('review_closed');
+    // The dead PR's URL is never handed back as pending.
+    expect(JSON.stringify(body)).not.toContain('pull/7');
   });
 });
