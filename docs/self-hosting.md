@@ -138,6 +138,14 @@ Same result, no installer — for people who distrust scripts.
 - All data lives in KV and survives updates. Rolling back = redeploying an
   older `nomad-cms.worker.js`.
 
+## The daily keep-alive cron
+
+The template's `wrangler.toml` ships a `[triggers]` cron (`17 4 * * *`, 04:17
+UTC) that rotates GitHub grants whose refresh token nears its six-month
+expiry — a login with no traffic keeps working instead of silently losing
+its token. It needs no extra step: it is part of the configuration
+`setup.mjs` deploys. Keep the `[triggers]` block when you edit the file.
+
 ## Client accesses (logins for other people)
 
 Inside the CMS, the **Clients** area creates restricted logins: each is

@@ -66,3 +66,11 @@ CLOUDFLARE_OAUTH_CLIENT_ID = ""
 CLOUDFLARE_OAUTH_REDIRECT_URI = ""
 VERCEL_OAUTH_CLIENT_ID = ""
 VERCEL_OAUTH_REDIRECT_URI = ""
+
+# ── Scheduled keep-alive ─────────────────────────────────────────────────────
+# Daily cron (04:17 UTC): rotates any GitHub grant whose refresh token
+# nears its six-month expiry, so a dormant login never loses its token
+# (docs/github-app.md). Shipped with the template — nothing to configure,
+# it works as soon as the Worker is deployed.
+[triggers]
+crons = ["17 4 * * *"]

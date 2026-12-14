@@ -7,8 +7,12 @@
  * list: health, gated platform status, SPA render with the built CSP,
  * SPA fallback for unknown routes and missing assets, asset MIME types
  * and cache policy, _headers security semantics, 405 on non-GET, ETag
- * revalidation. Any failure exits non-zero; the dev server is always
- * stopped on the way out.
+ * revalidation, and — audit 2026-12-14 — the built wrangler.toml's
+ * keep-alive cron plus one run of the scheduled handler through
+ * wrangler's --test-scheduled route. The dev server runs the exact
+ * wrangler version the installer pins (setup.mjs's WRANGLER_VERSION).
+ * Any failure exits non-zero; the dev server is always stopped on the
+ * way out.
  *
  * Run `npm run build:single` first (or let this script do it).
  */
@@ -17,11 +21,14 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WRANGLER_VERSION } from './setup.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const outDir = join(root, 'dist-single');
 const PORT = 8790;
 const BASE = `http://127.0.0.1:${PORT}`;
+/** Captured dev-server output (the scheduled check greps it). */
+const tail = [];
 
 let failures = 0;
 function check(name, ok, detail = '') {
@@ -166,6 +173,27 @@ async function runChecks() {
 
   const head = await fetch(`${BASE}/`, { method: 'HEAD' });
   check('HEAD / → 200, no body', head.status === 200 && head.body === null, `got ${head.status}`);
+
+  // Audit 2026-12-14: the keep-alive cron ships with the bundle. The dev
+  // server runs with --test-scheduled, so one request runs the handler.
+  const scheduled = await fetch(`${BASE}/__scheduled`);
+  check('GET /__scheduled → 200', scheduled.status === 200, `got ${scheduled.status}`);
+  const sawKeepAlive = await waitForOutput('Grant keep-alive:', 10000);
+  check(
+    'scheduled handler logged its keep-alive summary',
+    sawKeepAlive,
+    'no "Grant keep-alive:" line in the dev server output',
+  );
+}
+
+/** Waits until the dev server's captured output contains a substring. */
+async function waitForOutput(needle, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (tail.join('').includes(needle)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return tail.join('').includes(needle);
 }
 
 async function main() {
@@ -175,10 +203,28 @@ async function main() {
     if (build.status !== 0) process.exit(1);
   }
 
-  const tail = [];
+  // The built configuration must ship the keep-alive cron (audit 2026-12-14):
+  // an instance installed from the bundle must rotate dormant grants.
+  const builtToml = await readFile(join(outDir, 'wrangler.toml'), 'utf8');
+  check(
+    'dist-single/wrangler.toml ships the keep-alive cron',
+    /^crons = \["17 4 \* \* \*"\]$/m.test(builtToml),
+    'cron trigger missing from the built wrangler.toml',
+  );
+
+  // The same pinned wrangler version the installer uses (setup.mjs).
   const wrangler = spawn(
     'npx',
-    ['wrangler', 'dev', '--config', join('dist-single', 'wrangler.toml'), '--port', String(PORT)],
+    [
+      '-y',
+      `wrangler@${WRANGLER_VERSION}`,
+      'dev',
+      '--config',
+      join('dist-single', 'wrangler.toml'),
+      '--port',
+      String(PORT),
+      '--test-scheduled',
+    ],
     { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   wrangler.stdout.on('data', (chunk) => tail.push(`  ${chunk}`.slice(-2000)));
