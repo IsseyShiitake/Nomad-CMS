@@ -149,6 +149,11 @@ npm run dev:frontend
 
 The frontend runs at `http://localhost:5173` and proxies `/api` requests to the Worker at `http://localhost:8787`.
 
+> **Use `localhost` (or `127.0.0.1`), never another plain-http host.** The session cookie is a
+> `__Host-` cookie and is always sent `Secure`; browsers only accept that combination on
+> `localhost` and `127.0.0.1` over plain http — any other http host silently drops the cookie
+> and no login survives a page load.
+
 ### GitHub OAuth setup for local development
 
 1. Create a GitHub OAuth app at https://github.com/settings/developers
