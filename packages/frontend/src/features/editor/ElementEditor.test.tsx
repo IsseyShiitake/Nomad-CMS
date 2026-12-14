@@ -17,6 +17,7 @@ import { ElementEditor, type ElementEditorCallbacks } from './ElementEditor';
 
 const TEXT_ELEMENT: EditableElement = {
   id: 'el--p',
+  uid: 'u-text',
   tagName: 'p',
   textContent: 'Hello',
   src: null,
@@ -26,6 +27,7 @@ const TEXT_ELEMENT: EditableElement = {
 
 const IMAGE_ELEMENT: EditableElement = {
   id: 'el--img',
+  uid: 'u-image',
   tagName: 'img',
   textContent: null,
   src: '/old.png',
@@ -78,6 +80,7 @@ function renderElement(
 
 const MARKUP_ELEMENT: EditableElement = {
   id: 'el--p-link',
+  uid: 'u-markup',
   tagName: 'p',
   textContent: 'Call +33 1 or write to a@b.fr.',
   src: null,

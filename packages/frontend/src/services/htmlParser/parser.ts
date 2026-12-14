@@ -23,8 +23,22 @@ import { CMS_PLACEHOLDER_IMAGE_SRC } from '@cms/shared';
 
 /** A single editable element within a page. */
 export interface EditableElement {
-  /** Stable identifier for the element within the document. */
+  /**
+   * Stable identifier for the element within the document: the selector,
+   * which shifts when structural edits (insert/delete) renumber siblings.
+   * Remains the lookup key for EditOperation.elementId.
+   */
   id: string;
+
+  /**
+   * Position-independent identity of the element (audit 2026-12-14, D5).
+   * Every element gets a fresh uid at parse; an edit keeps the uid of
+   * every element that is the same DOM node as before (only genuinely new
+   * nodes — an insert, the fresh image inside a cloned wrapper unit — get
+   * fresh ones). The controller keys queued photos by uid so a photo
+   * follows its own image across selector shifts, deletes and undo.
+   */
+  uid: string;
 
   /** Tag name, e.g. "h1", "p", "img". */
   tagName: string;
@@ -318,6 +332,15 @@ function lineContext(
   return { aloneOnLine, indent, lineEnding: lineEnding || '\n' };
 }
 
+/** Monotonic uid source: fresh values are unique within any document. */
+let uidCounter = 0;
+
+/** A fresh element identity (never reused, never derived from position). */
+function freshUid(): string {
+  uidCounter += 1;
+  return `u${uidCounter}`;
+}
+
 /**
  * DOM-based parser implementation.
  *
@@ -325,7 +348,9 @@ function lineContext(
  * never hold persistent state. Element ids are assigned by parse order so
  * they are stable across text/src edits (no focus loss while typing) and
  * collision-free (a 32-bit hash could otherwise route an edit to the wrong
- * element).
+ * element). Element uids (D5) are identity, not position: apply() maps each
+ * old element to its DOM node before the edit and keeps the uid of every
+ * node that survives it.
  */
 export class DomHtmlParser implements HtmlParser {
   /** Parses raw HTML into an editable document model for the given element mode. */
@@ -347,6 +372,15 @@ export class DomHtmlParser implements HtmlParser {
     }
 
     const dom = new DOMParser().parseFromString(document.sourceHtml, 'text/html');
+    // Node identity map for D5: every old element's uid, keyed by the DOM
+    // node its selector locates in the freshly parsed (pre-mutation) DOM.
+    // Nodes that survive the edit keep their uid; new nodes (inserts, the
+    // fresh image inside a cloned unit) get fresh ones.
+    const knownUids = new Map<Element, string>();
+    for (const element of document.elements) {
+      const node = dom.querySelector(element.selector);
+      if (node) knownUids.set(node, element.uid);
+    }
     const element = dom.querySelector(target.selector);
     if (!element) {
       return { document, error: 'Element not found.' };
@@ -506,7 +540,7 @@ export class DomHtmlParser implements HtmlParser {
       }
     }
 
-    return { document: toEditableDocument(dom, sourceHtml, document.mode), error: null };
+    return { document: toEditableDocument(dom, sourceHtml, document.mode, knownUids), error: null };
   }
 }
 
@@ -743,11 +777,16 @@ function elementToText(element: Element): string {
  * formatting. Element ids are the unique selector for each element, which is
  * stable across text/src edits (no focus loss while typing) and
  * collision-free.
+ *
+ * `knownUids` (apply only) carries the pre-edit node → uid map: an element
+ * that is the same DOM node keeps its uid, everything else gets a fresh one.
+ * parse() passes nothing, so a fresh parse assigns all-fresh uids.
  */
 function toEditableDocument(
   document: Document,
   sourceHtml: string,
   mode: ScanMode,
+  knownUids?: Map<Element, string>,
 ): EditableDocument {
   // Generic mode targets the beacon tags (h1/h2/p/img); editable mode
   // targets only elements explicitly marked data-editable/-block.
@@ -763,6 +802,9 @@ function toEditableDocument(
       // text/src edits and same-tag-sibling inserts — only structural edits
       // that shift an element's position change its selector, which is correct.
       id: `el--${selector}`,
+      // Identity, not position (D5): same DOM node as before the edit →
+      // the same uid; a new node → a fresh one.
+      uid: knownUids?.get(element) ?? freshUid(),
       tagName: element.tagName.toLowerCase(),
       textContent: isImage ? null : elementToText(element),
       src: isImage ? element.getAttribute('src') : null,
