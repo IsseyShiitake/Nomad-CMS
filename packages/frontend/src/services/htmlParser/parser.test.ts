@@ -1064,3 +1064,59 @@ describe('DomHtmlParser whitespace handling (audit 2026-12-14, T5)', () => {
     expect(outcome.document!.sourceHtml).not.toContain('<br>');
   });
 });
+
+describe('DomHtmlParser replace-image drops stale srcset (audit 2026-12-14, T7)', () => {
+  const RESPONSIVE = `
+  <!doctype html>
+  <html><body>
+    <img src="/old.png" srcset="photo.jpg 1x, photo@2x.jpg 2x" sizes="(max-width: 600px) 480px, 800px" alt="hero" />
+  </body></html>`;
+
+  function parseResponsive() {
+    return parser.parse(RESPONSIVE, 'generic');
+  }
+
+  it('removes srcset and sizes when a different src is set', () => {
+    const doc = parseResponsive();
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: 'images/cat.jpg',
+    });
+    expect(outcome.error).toBeNull();
+    const committed = outcome.document!.sourceHtml;
+    expect(committed).toContain('src="images/cat.jpg"');
+    expect(committed).not.toContain('srcset');
+    expect(committed).not.toContain('sizes=');
+    // The alt text survives the replace.
+    expect(committed).toContain('alt="hero"');
+  });
+
+  it('changes nothing when the replace carries the current src', () => {
+    const doc = parseResponsive();
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: img.src!,
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toBe(RESPONSIVE);
+  });
+
+  it('leaves srcset and sizes when the src is cleared', () => {
+    const doc = parseResponsive();
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: '',
+    });
+    expect(outcome.error).toBeNull();
+    const committed = outcome.document!.sourceHtml;
+    expect(committed).toContain('src=""');
+    expect(committed).toContain('srcset="photo.jpg 1x, photo@2x.jpg 2x"');
+    expect(committed).toContain('sizes=');
+  });
+});

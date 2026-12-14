@@ -593,7 +593,12 @@ function editText(element: Element, value: string | null): string | null {
  *
  * An empty string is accepted (the field can be cleared — audit papercut);
  * the editor's save guard then blocks committing the source-less image
- * until a file is uploaded or an existing image is picked. */
+ * until a file is uploaded or an existing image is picked.
+ *
+ * A DIFFERENT non-empty src drops the element's `srcset` and `sizes`
+ * (audit 2026-12-14, T7): they describe variants of the OLD image, and
+ * browsers prefer srcset over src — keeping them would keep showing the
+ * old picture after the replace. The new image has no variants. */
 function replaceImage(element: Element, value: string | null): string | null {
   if (element.tagName.toLowerCase() !== 'img') {
     return 'Image replacement is only available for images.';
@@ -601,7 +606,14 @@ function replaceImage(element: Element, value: string | null): string | null {
   if (value == null) {
     return 'Image src is required.';
   }
-  element.setAttribute('src', value.trim());
+  const next = value.trim();
+  if (next !== element.getAttribute('src')) {
+    element.setAttribute('src', next);
+    if (next !== '') {
+      element.removeAttribute('srcset');
+      element.removeAttribute('sizes');
+    }
+  }
   return null;
 }
 
