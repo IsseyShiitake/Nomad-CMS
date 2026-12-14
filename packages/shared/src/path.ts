@@ -127,3 +127,50 @@ export function safeAssetPath(path: string): string | null {
   }
   return segments.join('/');
 }
+/**
+ * Converts a repository-relative asset path into the src value a page at
+ * `pagePath` should carry.
+ *
+ * Uploads and the existing-image picker answer with repository paths
+ * (e.g. "images/cat.jpg"), but the browser resolves a relative src against
+ * the PAGE's folder: written verbatim on blog/post.html it points at
+ * /blog/images/cat.jpg, a file that does not exist (audit 2026-12-14, T8).
+ * The src must therefore be relative to the page's folder — one "../" per
+ * folder level of the page, minus any shared prefix.
+ *
+ * Absolute paths ("/…") and URLs (http:, https:, data:) are returned
+ * unchanged: they never resolve against the page's folder. A page at the
+ * repository root keeps the repository path as-is (no leading "./").
+ *
+ * @example
+ *   toPageRelativePath('images/cat.jpg', 'index.html')       // 'images/cat.jpg'
+ *   toPageRelativePath('images/cat.jpg', 'blog/post.html')    // '../images/cat.jpg'
+ *   toPageRelativePath('blog/img/a.png', 'blog/post.html')    // 'img/a.png'
+ */
+export function toPageRelativePath(repoPath: string, pagePath: string): string {
+  if (repoPath.startsWith('/')) return repoPath;
+  if (
+    repoPath.startsWith('http:') ||
+    repoPath.startsWith('https:') ||
+    repoPath.startsWith('data:')
+  ) {
+    return repoPath;
+  }
+  const pageSegments = pagePath.split('/').filter(Boolean);
+  // The page's folder: every segment but the filename itself. A page at the
+  // repository root has none.
+  const folderSegments = pageSegments.slice(0, -1);
+  if (folderSegments.length === 0) return repoPath;
+  const targetSegments = repoPath.split('/').filter(Boolean);
+  // The shared prefix between the page's folder and the target cancels out.
+  let shared = 0;
+  while (
+    shared < folderSegments.length &&
+    shared < targetSegments.length &&
+    folderSegments[shared] === targetSegments[shared]
+  ) {
+    shared += 1;
+  }
+  const ups = '../'.repeat(folderSegments.length - shared);
+  return ups + targetSegments.slice(shared).join('/');
+}

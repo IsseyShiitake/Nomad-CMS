@@ -14,6 +14,7 @@
 import { getPage, savePage } from '@/api';
 import { ApiClientError } from '@/api/client';
 import type { ImageAsset } from '@cms/shared';
+import { toPageRelativePath } from '@cms/shared';
 import type { ImageManager } from '@/services/images';
 
 /**
@@ -421,13 +422,16 @@ export class InMemoryEditorController implements EditorController {
         srcUpdates.set(elementId, path);
       }
 
-      // Phase 2 — apply src updates and serialize the final HTML.
+      // Phase 2 — apply src updates and serialize the final HTML. The src
+      // written into the page must be relative to the PAGE's folder: the
+      // upload answers with a repository path, which the browser would
+      // resolve against the page's folder (audit 2026-12-14, T8).
       let document = this.document;
       for (const [elementId, src] of srcUpdates) {
         const outcome = this.parser.apply(document, {
           elementId,
           type: 'replace-image',
-          value: src,
+          value: toPageRelativePath(src, this.pagePath),
         });
         if (outcome.error) {
           throw new Error(outcome.error);

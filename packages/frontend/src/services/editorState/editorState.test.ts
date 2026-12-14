@@ -530,3 +530,79 @@ describe('InMemoryEditorController image listing (audit 2026-11-15)', () => {
     expect(controller.images).toEqual([]); // additive: failure just empties it
   });
 });
+
+describe('InMemoryEditorController save writes page-relative image srcs (audit 2026-12-14, T8)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** A page whose img will get an uploaded photo. */
+  const BLOG_FIXTURE = `<!doctype html>
+<html><head><title>T</title></head><body>
+  <img src="/old.png" alt="hero" />
+</body></html>`;
+
+  function makeController() {
+    const imageManager: ImageManager = {
+      uploadImage: async (): Promise<ImageAsset> => ({
+        path: 'images/cat.jpg',
+        name: 'cat.jpg',
+        size: 10,
+        mimeType: 'image/jpeg',
+        sha: 'sha',
+        updatedAt: null,
+      }),
+      listImages: async () => [],
+    };
+    return new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager,
+    });
+  }
+
+  async function saveWithUpload(pagePath: string, fixture: string): Promise<string> {
+    const controller = makeController();
+    vi.mocked(getPage).mockResolvedValue({
+      path: pagePath,
+      content: fixture,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    const document = await controller.loadPage(pagePath, 'generic');
+    const img = document.elements.find((element) => element.tagName === 'img')!;
+    controller.registerImageUpload(
+      img.id,
+      new File([new Uint8Array([1])], 'cat.jpg', { type: 'image/jpeg' }),
+    );
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    return vi.mocked(savePage).mock.calls[0]![3];
+  }
+
+  it('commits ../images/cat.jpg on blog/post.html and resolves to the repository root', async () => {
+    const committedContent = await saveWithUpload('blog/post.html', BLOG_FIXTURE);
+
+    expect(committedContent).toContain('src="../images/cat.jpg"');
+    expect(committedContent).toContain('alt="hero"');
+    // The browser resolves the relative src against the page's folder, so
+    // the raw asset route at the repository root is what it hits.
+    const src = /src="([^"]+)"/.exec(committedContent)![1]!;
+    const resolved = new URL(src, 'http://localhost/api/repositories/octocat/site/raw/blog/')
+      .pathname;
+    expect(resolved.endsWith('/raw/images/cat.jpg')).toBe(true);
+  });
+
+  it('commits images/cat.jpg unchanged on a root page', async () => {
+    const committedContent = await saveWithUpload('index.html', BLOG_FIXTURE);
+    expect(committedContent).toContain('src="images/cat.jpg"');
+    expect(committedContent).not.toContain('../images/cat.jpg');
+  });
+
+  it('commits ../../images/cat.jpg two folders deep', async () => {
+    const committedContent = await saveWithUpload('blog/2026/post.html', BLOG_FIXTURE);
+    expect(committedContent).toContain('src="../../images/cat.jpg"');
+  });
+});

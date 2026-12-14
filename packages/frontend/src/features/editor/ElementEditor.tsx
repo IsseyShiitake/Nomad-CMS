@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import { MAX_IMAGE_BYTES, sanitizeImageFileName } from '@cms/shared';
+import { MAX_IMAGE_BYTES, sanitizeImageFileName, toPageRelativePath } from '@cms/shared';
 import type { ImageAsset } from '@cms/shared';
 import type { EditableElement, InsertableTag } from '@/services/htmlParser';
 import { ConfirmDialog } from '@/ui/components/ConfirmDialog';
@@ -45,6 +45,7 @@ export function ElementEditor({
   element,
   callbacks,
   images,
+  pagePath = '',
   isActive,
   onActivate,
 }: {
@@ -52,6 +53,13 @@ export function ElementEditor({
   callbacks: ElementEditorCallbacks;
   /** Existing repository images, for the reuse picker (empty hides it). */
   images: ImageAsset[];
+  /**
+   * Repository path of the page being edited. The picker's repository paths
+   * must be converted relative to this page's folder before they are
+   * written into the src (a hand-typed src stays verbatim). Absent means
+   * the repository root.
+   */
+  pagePath?: string;
   /** True when this row matches the element last clicked (preview or panel). */
   isActive: boolean;
   /** Marks this row active (preview scrolls to the matching area). */
@@ -176,7 +184,12 @@ export function ElementEditor({
                 aria-label={m.editor.pickExistingAria}
                 onChange={(event) => {
                   const path = event.target.value;
-                  if (path) callbacks.onReplaceImage(element.id, path);
+                  if (path) {
+                    // The picker answers in repository paths; the src must be
+                    // relative to THIS page's folder or the browser resolves
+                    // it against the wrong directory (audit 2026-12-14, T8).
+                    callbacks.onReplaceImage(element.id, toPageRelativePath(path, pagePath));
+                  }
                 }}
               >
                 <option value="">{m.editor.pickExisting}</option>

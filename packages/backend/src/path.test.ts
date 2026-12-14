@@ -15,6 +15,7 @@ import {
   safeAssetPath,
   sanitizeImageFileName,
   safePagePath,
+  toPageRelativePath,
 } from '@cms/shared';
 
 describe('safePagePath', () => {
@@ -93,5 +94,39 @@ describe('encodePath', () => {
   it('encodes each segment without touching separators', () => {
     expect(encodePath('a b/c&d.png')).toBe('a%20b/c%26d.png');
     expect(encodePath('plain.css')).toBe('plain.css');
+  });
+});
+
+describe('toPageRelativePath (audit 2026-12-14, T8)', () => {
+  it('returns the asset unchanged for a root page', () => {
+    expect(toPageRelativePath('images/cat.jpg', 'index.html')).toBe('images/cat.jpg');
+  });
+
+  it('adds one ../ per folder level of the page', () => {
+    expect(toPageRelativePath('images/cat.jpg', 'blog/post.html')).toBe('../images/cat.jpg');
+    expect(toPageRelativePath('images/cat.jpg', 'blog/2026/post.html')).toBe(
+      '../../images/cat.jpg',
+    );
+  });
+
+  it('drops the shared folder prefix instead of writing blog/blog/', () => {
+    expect(toPageRelativePath('blog/img/a.png', 'blog/post.html')).toBe('img/a.png');
+  });
+
+  it('returns absolute and URL sources unchanged', () => {
+    expect(toPageRelativePath('/images/cat.jpg', 'blog/post.html')).toBe('/images/cat.jpg');
+    expect(toPageRelativePath('http://cdn.example/cat.jpg', 'blog/post.html')).toBe(
+      'http://cdn.example/cat.jpg',
+    );
+    expect(toPageRelativePath('https://cdn.example/cat.jpg', 'blog/post.html')).toBe(
+      'https://cdn.example/cat.jpg',
+    );
+    expect(toPageRelativePath('data:image/png;base64,AAAA', 'blog/post.html')).toBe(
+      'data:image/png;base64,AAAA',
+    );
+  });
+
+  it('treats a bare filename page as the repository root', () => {
+    expect(toPageRelativePath('images/cat.jpg', 'post.html')).toBe('images/cat.jpg');
   });
 });
