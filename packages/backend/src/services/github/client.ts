@@ -9,13 +9,14 @@
  * never logged or returned to the frontend.
  */
 
-import { encodePath, MAX_IMAGE_BYTES } from '@cms/shared';
+import { encodePath, MAX_PAGE_BYTES } from '@cms/shared';
 import type {
   ImageAsset,
   Repository,
   RepositoryFile,
   UserProfile,
 } from '@cms/shared';
+import { bytesToBase64 } from '../../core/encoding';
 
 /** GitHub user object from the API. */
 interface GitHubUser {
@@ -326,16 +327,16 @@ export class GitHubClient {
       if (!response.ok) {
         throw new GitHubError(response.status, `raw fetch ${response.status}`);
       }
-      // Cap the raw read at the save gate: a page larger than MAX_IMAGE_BYTES
+      // Cap the raw read at the save gate: a page larger than MAX_PAGE_BYTES
       // can never be committed by the CMS (the save route rejects it), so
       // buffering it is pure memory pressure. The declared Content-Length can
       // lie, so the post-read byteLength check stays authoritative.
       const declaredLength = Number.parseInt(response.headers.get('Content-Length') ?? '', 10);
-      if (Number.isFinite(declaredLength) && declaredLength > MAX_IMAGE_BYTES) {
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_PAGE_BYTES) {
         throw new GitHubError(413, `raw fetch body too large (declared ${declaredLength})`);
       }
       const buffer = await response.arrayBuffer();
-      if (buffer.byteLength > MAX_IMAGE_BYTES) {
+      if (buffer.byteLength > MAX_PAGE_BYTES) {
         throw new GitHubError(413, `raw fetch body too large (${buffer.byteLength})`);
       }
       const content = new TextDecoder().decode(buffer);
@@ -619,17 +620,8 @@ export class GitHubClient {
     return this.encodeBase64Bytes(bytes);
   }
 
-  /** Encodes raw bytes to base64 for the contents API.
-   *
-   * Builds the binary string in 32 KiB chunks (same pattern as the session
-   * store) instead of concatenating one character per byte — a 10 MiB image
-   * would otherwise perform 10 million string concatenations. */
+  /** Encodes raw bytes to base64 for the contents API (core/encoding). */
   private encodeBase64Bytes(bytes: Uint8Array): string {
-    const chunkSize = 0x8000;
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-    }
-    return btoa(binary);
+    return bytesToBase64(bytes);
   }
 }

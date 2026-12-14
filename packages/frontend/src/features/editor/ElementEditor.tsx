@@ -101,8 +101,9 @@ export function ElementEditor({
   /** Handles a selected local image file.
    *
    * Client-side pre-checks mirror the backend gates (extension allowlist,
-   * MAX_IMAGE_BYTES) so an invalid pick is rejected before it is ever
-   * queued — instead of uploading fully and failing at save time. */
+   * MAX_IMAGE_BYTES — 1 MiB, the Workers Free CPU budget) so an invalid
+   * pick is rejected before it is ever queued — instead of uploading fully
+   * and failing at save time. */
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (file) {

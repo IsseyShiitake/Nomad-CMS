@@ -37,8 +37,21 @@ const IMAGE_EXTENSIONS: Record<string, true> = {
   png: true, jpg: true, jpeg: true, gif: true, webp: true, avif: true,
 };
 
-/** Maximum image upload size in bytes (10 MiB). Caps base64/JSON body growth. */
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/**
+ * Maximum image upload size in bytes: 1 MiB. The Workers Free plan allows
+ * ~10 ms of CPU per request; base64-encoding anything much larger than
+ * this risks dying with Cloudflare error 1102 even with the native
+ * `Uint8Array.prototype.toBase64`. A Paid-plan operator can raise this
+ * constant and rebuild. Caps base64/JSON body growth.
+ */
+export const MAX_IMAGE_BYTES = 1024 * 1024;
+
+/**
+ * Maximum HTML page size in bytes: 10 MiB (today's historical limit,
+ * kept for page saves and reads). Text pages do not pay the image
+ * routes' encoding cost on the same critical path.
+ */
+export const MAX_PAGE_BYTES = 10 * 1024 * 1024;
 
 /** Returns the lowercased extension (without dot) of a filename, or ''. */
 function extensionOf(name: string): string {

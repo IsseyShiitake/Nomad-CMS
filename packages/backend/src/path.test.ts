@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_IMAGE_BYTES,
+  MAX_PAGE_BYTES,
   basename,
   encodePath,
   safeAssetPath,
@@ -59,9 +60,13 @@ describe('basename', () => {
   });
 });
 
-describe('MAX_IMAGE_BYTES', () => {
-  it('is 10 MiB', () => {
-    expect(MAX_IMAGE_BYTES).toBe(10 * 1024 * 1024);
+describe('size limits (audit 2026-12-14, D7)', () => {
+  it('caps image uploads at 1 MiB for the Workers Free CPU budget', () => {
+    expect(MAX_IMAGE_BYTES).toBe(1024 * 1024);
+  });
+
+  it('keeps the 10 MiB page limit', () => {
+    expect(MAX_PAGE_BYTES).toBe(10 * 1024 * 1024);
   });
 });
 

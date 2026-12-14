@@ -231,8 +231,12 @@ instances per account are fine (distinct Worker names).
 
 **What does the free tier allow?** For personal use, the Workers free
 plan's daily request allowance and KV free tier are comfortably above what
-one operator and a few clients generate. See the README FAQ for the short
-version.
+one operator and a few clients generate. One real Free-plan constraint is
+CPU per request (~10 ms): photo uploads are capped at 1 MiB
+(`MAX_IMAGE_BYTES` in `packages/shared/src/path.ts`) so encoding never
+blows the budget; raise that constant and rebuild on a Paid plan if you
+need larger photos. HTML pages keep their 10 MiB limit. See the README
+FAQ for the short version.
 
 **How do I completely remove an instance?**
 `npx wrangler delete --name <name>`, then delete the two
