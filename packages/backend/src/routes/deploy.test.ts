@@ -855,4 +855,25 @@ describe('deploy routes: revoked client sessions (audit 2026-11-15 follow-up)', 
     const response = await deployRoutes.handle('/links/octocat/site', linksRequest(), ctx);
     expect(response.status).toBe(401);
   });
+
+  it('a legacy client session without clientId is rejected with 401 (audit 2026-12-14, D3)', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const legacy = await sessions.createClientSession(
+      'ghp_client',
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      undefined,
+    );
+    const response = await deployRoutes.handle(
+      '/links/octocat/site',
+      new Request('http://localhost/api/deploy/links/octocat/site', {
+        headers: { Cookie: `__Host-cms_session=${legacy}`, 'X-CSRF-Token': 'x' },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(401);
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
 });

@@ -306,11 +306,12 @@ export const authRoutes = {
     });
     // Cookie flags follow the deployment mode, not the individual request's
     // scheme. SameSite=None is only used when a credentialed cross-origin
-    // allowlist is actually configured. Secure is the default (https prod):
-    // an empty or malformed redirect URI must still emit it, because a
-    // __Host- cookie without Secure is silently rejected by the browser and
-    // login breaks with no error. Only an explicit plain-http URI (local
-    // development) opts out — the browser would reject Secure over http.
+    // allowlist is actually configured. Secure is ALWAYS emitted (audit
+    // 2026-12-14, D-decision): __Host- cookies without Secure are silently
+    // rejected by the browser, and the one assumed exception was wrong —
+    // plain http on localhost/127.0.0.1 is a secure context where __Host-
+    // cookies with Secure work fine, so local development never drops the
+    // login cookie either.
     const allowCrossOrigin = isCredentialedCorsEnabled(ctx.env);
     // GET /authorize — build the GitHub OAuth authorize URL with a fresh,
     // server-issued state stored in KV (10-minute TTL). The frontend just
