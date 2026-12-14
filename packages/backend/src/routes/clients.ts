@@ -182,14 +182,22 @@ export const clientsRoutes = {
         failedAttempts: 0,
         lockedUntil: null,
       });
+      // Durable half of the reset (D3): every session issued BEFORE this
+      // moment is invalid from now on — a password reset must actually
+      // sign existing sessions out.
+      await store.setGuard(clientId, { sessionsValidFrom: new Date().toISOString() });
       return json({ password });
     }
 
     // POST /:id/revoke — block future sign-ins (record kept).
     if (segments.length === 2 && segments[1] === 'revoke' && request.method === 'POST') {
+      const record = await store.get(clientId);
+      if (!record) return jsonError('not_found', 'Client access not found', 404);
       const updated = await store.update(clientId, { revoked: true });
-      if (!updated) return jsonError('not_found', 'Client access not found', 404);
-      return json(store.toAccess(updated));
+      // Durable half of the revoke (D3): the guard survives a concurrent
+      // login's stale write-back of the record.
+      await store.setGuard(clientId, { revoked: true });
+      return json(store.toAccess({ ...record, revoked: true, ...(updated ?? {}) }));
     }
 
     // POST /:id/language — set the preferred UI language.
@@ -226,7 +234,9 @@ export const clientsRoutes = {
       return json(store.toAccess(updated));
     }
 
-    // DELETE /:id — permanently remove the access.
+    // DELETE /:id — permanently remove the access. The store writes the
+    // guard (revoked) BEFORE deleting the record, so a login in flight
+    // cannot resurrect a deleted access (D3).
     if (segments.length === 1 && request.method === 'DELETE') {
       const record = await store.get(clientId);
       if (!record) return jsonError('not_found', 'Client access not found', 404);

@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Env } from '../env';
-import { SessionManager } from '../services/auth';
+import { ClientStore, SessionManager } from '../services/auth';
 import { handleApiRequest } from './index';
 
 const KEY = 'oDUtY2LrlmkJi0/WHDoEwY9ZfUOFYaFV9qE3QBFLZ7Q=';
@@ -79,6 +79,42 @@ const CF_PROJECTS = {
   ],
 };
 
+
+/**
+ * Creates a LIVE client access record and a session bound to it (audit
+ * 2026-12-14, D3: legacy sessions without a clientId are signed out now,
+ * so tests exercising client behavior need a real access).
+ */
+async function liveClientSession(
+  kv: KVNamespace,
+  sessions: SessionManager,
+  token: string,
+): Promise<string> {
+  const store = new ClientStore(kv, KEY);
+  await store.create({
+    clientId: 'acme-corp',
+    label: 'ACME Corp',
+    repo: { owner: 'octocat', repo: 'site' },
+    createdBy: 'octocat',
+    passwordHash: 'hash',
+    salt: 'salt',
+    githubToken: await store.encryptGitHubToken(token),
+    createdAt: '2026-12-14T00:00:00Z',
+    lastUsedAt: null,
+    revoked: false,
+    failedAttempts: 0,
+    lockedUntil: null,
+  });
+  return sessions.createClientSession(
+    token,
+    { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+    { owner: 'octocat', repo: 'site' },
+    'octocat',
+    null,
+    'acme-corp',
+  );
+}
+
 describe('deploy pipeline end to end', () => {
   let env: Env;
   let adminSession: string;
@@ -110,11 +146,7 @@ describe('deploy pipeline end to end', () => {
       name: 'Octocat',
       avatarUrl: null,
     });
-    clientSession = await sessions.createClientSession(
-      'ghp_client',
-      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-    );
+    clientSession = await liveClientSession(kv, sessions, 'ghp_client');
     fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
   });

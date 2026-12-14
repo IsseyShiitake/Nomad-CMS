@@ -28,7 +28,7 @@
  */
 
 import { jsonError, readSessionToken } from '../core/http';
-import { SessionManager, resolveEncryptionKey } from '../services/auth';
+import { SessionManager, resolveEncryptionKey, resolveLiveClientRecord } from '../services/auth';
 import type { RouteContext } from './index';
 
 /** Host suffixes whose sites the proxy may frame. */
@@ -85,6 +85,19 @@ export const previewRoutes = {
       clientSecret: ctx.env.GITHUB_CLIENT_SECRET,
     }).getSession(token);
     if (!session) return jsonError('unauthorized', 'Not authenticated', 401);
+
+    // Client sessions get the same live re-check as every other route
+    // family (audit 2026-12-14, D3): a revoked, deleted or reset access
+    // loses preview reads too, and a legacy client session without a
+    // clientId is signed out — fail closed.
+    if ((session.kind ?? 'admin') === 'client') {
+      const live = await resolveLiveClientRecord(
+        ctx.env.SESSION_KV,
+        await resolveEncryptionKey(ctx.env),
+        session,
+      );
+      if (!live) return jsonError('unauthorized', 'Not authenticated', 401);
+    }
 
     const raw = new URL(request.url).searchParams.get('url');
     if (!raw) return jsonError('invalid_url', 'Missing url parameter', 400);

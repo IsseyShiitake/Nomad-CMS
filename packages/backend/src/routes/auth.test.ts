@@ -932,3 +932,294 @@ describe('client login grant resolution', () => {
     expect(error.code).toBe('revoked');
   });
 });
+
+describe('durable revoke and password reset (audit 2026-12-14, B7/B4, D3)', () => {
+  let kv: KVNamespace;
+  let ctx: RouteContext;
+  let raw: Map<string, { value: string }>;
+
+  beforeEach(async () => {
+    ({ kv, store: raw } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    const store = new ClientStore(kv, KEY);
+    const salt = await generateSalt();
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: await hashPassword('horse-battery', salt),
+      salt,
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+  });
+
+  /** Reads a raw KV value through the mock's { value } envelope. */
+  function readRaw(key: string): Record<string, unknown> {
+    return JSON.parse(raw.get(key)!.value) as Record<string, unknown>;
+  }
+
+  /** Writes a raw KV value through the mock's { value } envelope. */
+  function writeRaw(key: string, value: unknown): void {
+    raw.set(key, { value: JSON.stringify(value) });
+  }
+
+  async function login(clientId = 'acme-corp', password = 'horse-battery'): Promise<Response> {
+    return authRoutes.handle(
+      '/client-login',
+      new Request('http://localhost/api/auth/client-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId, password }),
+      }),
+      ctx,
+    );
+  }
+
+  function sessionCookieOf(response: Response): string {
+    const set = response.headers.get('Set-Cookie') ?? '';
+    return /__Host-cms_session=([^;]+)/.exec(set)![1]!;
+  }
+
+  it('B7 model (i): a login whose record read is pre-revoke still answers 401 revoked and writes nothing', async () => {
+    const preRevoke = raw.get('client:acme-corp')!.value;
+    const store = new ClientStore(kv, KEY);
+    await store.setGuard('acme-corp', { revoked: true });
+    // Also flip the record so the revoke is fully durable in both places.
+    await store.update('acme-corp', { revoked: true });
+    raw.set('client:acme-corp', { value: preRevoke }); // the login's stale view
+
+    const response = await login();
+
+    expect(response.status).toBe(401);
+    const body = (await response.json()) as { error?: { code: string } };
+    expect(body.error?.code).toBe('revoked');
+    // No write-back resurrected the record.
+    expect(readRaw('client:acme-corp').revoked).toBe(false);
+    // ...but the merged view still reports the access as revoked.
+    expect((await new ClientStore(kv, KEY).get('acme-corp'))!.revoked).toBe(true);
+  });
+
+  it('B7 model (ii): a landed write-back of revoked:false still lists as revoked and the session is rejected', async () => {
+    const ok = await login();
+    expect(ok.status).toBe(200);
+    const cookie = sessionCookieOf(ok);
+
+    const store = new ClientStore(kv, KEY);
+    await store.update('acme-corp', { revoked: true });
+    await store.setGuard('acme-corp', { revoked: true });
+    // The racing login's write-back lands AFTER the revoke: the record flag
+    // is resurrected by last-write-wins…
+    const resurrected = readRaw('client:acme-corp');
+    resurrected.revoked = false;
+    writeRaw('client:acme-corp', resurrected);
+
+    // GET /api/clients (admin session) lists the access as revoked anyway.
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const clientsRoute = await import('./clients');
+    const listed = await clientsRoute.clientsRoutes.handle(
+      '/',
+      new Request('http://localhost/api/clients', {
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    const accesses = ((await listed.json()) as { data: Array<{ clientId: string; revoked: boolean }> }).data;
+    expect(accesses.find((a) => a.clientId === 'acme-corp')!.revoked).toBe(true);
+
+    // The stale login's session is rejected on the repositories route.
+    const reposRoute = await import('./repositories');
+    const repos = await reposRoute.repositoryRoutes.handle(
+      '/octocat/site/contents',
+      new Request('http://localhost/api/repositories/octocat/site/contents', {
+        headers: { Cookie: `__Host-cms_session=${cookie}` },
+      }),
+      ctx,
+    );
+    expect(repos.status).toBe(401);
+  });
+
+  it('B4 inverted: reset-password invalidates existing sessions; the new password works', async () => {
+    const first = await login();
+    expect(first.status).toBe(200);
+    const oldCookie = sessionCookieOf(first);
+
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const clientsRoute = await import('./clients');
+    const reset = await clientsRoute.clientsRoutes.handle(
+      '/acme-corp/reset-password',
+      new Request('http://localhost/api/clients/acme-corp/reset-password', {
+        method: 'POST',
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    expect(reset.status).toBe(200);
+    const newPassword = ((await reset.json()) as { data: { password: string } }).data.password;
+
+    // The OLD cookie: rejected on the repositories route, null from /session.
+    const reposRoute = await import('./repositories');
+    const repos = await reposRoute.repositoryRoutes.handle(
+      '/octocat/site/contents',
+      new Request('http://localhost/api/repositories/octocat/site/contents', {
+        headers: { Cookie: `__Host-cms_session=${oldCookie}` },
+      }),
+      ctx,
+    );
+    expect(repos.status).toBe(401);
+
+    const sessionCheck = await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session', {
+        headers: { Cookie: `__Host-cms_session=${oldCookie}` },
+      }),
+      ctx,
+    );
+    expect(((await sessionCheck.json()) as { data: unknown }).data).toBeNull();
+
+    // A login with the NEW password works and its session is accepted.
+    const second = await login('acme-corp', newPassword);
+    expect(second.status).toBe(200);
+    const newCookie = sessionCookieOf(second);
+    const accepted = await reposRoute.repositoryRoutes.handle(
+      '/octocat/site/contents',
+      new Request('http://localhost/api/repositories/octocat/site/contents', {
+        headers: { Cookie: `__Host-cms_session=${newCookie}` },
+      }),
+      ctx,
+    );
+    expect(accepted.status).not.toBe(401);
+  });
+
+  it('a deleted access cannot be resurrected by a login in flight', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const clientsRoute = await import('./clients');
+    const del = await clientsRoute.clientsRoutes.handle(
+      '/acme-corp',
+      new Request('http://localhost/api/clients/acme-corp', {
+        method: 'DELETE',
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    expect(del.status).toBe(200);
+    expect(raw.has('client:acme-corp')).toBe(false);
+    expect(raw.has('client-guard:acme-corp')).toBe(true);
+
+    // Even a login that reads a pre-delete copy of the record cannot get in:
+    // simulate by restoring the record bytes the login would have seen.
+    const store = new ClientStore(kv, KEY);
+    void store;
+    writeRaw('client:acme-corp', {
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: await hashPassword('horse-battery', 'AAAAAAAAAAAAAAAAAAAAAA=='),
+      salt: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+
+    const response = await login();
+    expect(response.status).toBe(401);
+  });
+
+  it('re-creating an access id that was deleted before works (the guard is cleared)', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const clientsRoute = await import('./clients');
+    await clientsRoute.clientsRoutes.handle(
+      '/acme-corp',
+      new Request('http://localhost/api/clients/acme-corp', {
+        method: 'DELETE',
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+
+    // The admin re-creates an access under the same id (the service create
+    // clears the guard).
+    const store = new ClientStore(kv, KEY);
+    const salt = await generateSalt();
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: await hashPassword('horse-battery', salt),
+      salt,
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+
+    const response = await login();
+    expect(response.status).toBe(200);
+    const cookie = sessionCookieOf(response);
+    const sessionCheck = await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session', {
+        headers: { Cookie: `__Host-cms_session=${cookie}` },
+      }),
+      ctx,
+    );
+    expect(((await sessionCheck.json()) as { data: { kind: string } }).data.kind).toBe('client');
+  });
+
+  it('legacy client session without clientId is answered as signed out', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const legacy = await sessions.createClientSession(
+      'ghp_admin',
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      undefined,
+    );
+    const response = await authRoutes.handle(
+      '/session',
+      new Request('http://localhost/api/auth/session', {
+        headers: { Cookie: `__Host-cms_session=${legacy}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { data: unknown }).data).toBeNull();
+  });
+});

@@ -30,8 +30,8 @@ export {
 } from './platformOauth';
 export type { PlatformOAuthClient, PlatformTokens, PlatformIdentity } from './platformOauth';
 export { PlatformOAuthError } from './platformOauth';
-export { ClientStore } from './clients';
-export type { ClientRecord } from './clients';
+export { ClientStore, resolveLiveClientRecord } from './clients';
+export type { ClientRecord, ClientGuard } from './clients';
 export {
   generateClientId,
   generatePassword,

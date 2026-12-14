@@ -38,7 +38,7 @@ import {
   suffixedImageName,
 } from '@cms/shared';
 import { readSessionToken, json, jsonError, SECURITY_HEADERS } from '../core/http';
-import { ClientStore, SessionManager, resolveEncryptionKey } from '../services/auth';
+import { ClientStore, SessionManager, resolveEncryptionKey, resolveLiveClientRecord } from '../services/auth';
 import type { SessionRecord } from '../services/auth';
 import {
   GitHubClient,
@@ -88,15 +88,20 @@ async function resolveSession(
   });
   const session: SessionRecord | null = await sessions.getSession(token);
   if (!session) return null;
-  // Trust-boundary re-check (audit 2026-11-15, must-fix): the access record
-  // can be revoked or deleted while the session cookie is still live — the
-  // 7-day sliding session is NOT invalidated by either, and it is not
-  // indexed by clientId to purge. The session alone must not keep granting
-  // write access on the admin's stored token.
-  if ((session.kind ?? 'admin') === 'client' && session.clientId) {
-    const store = new ClientStore(ctx.env.SESSION_KV, await resolveEncryptionKey(ctx.env));
-    const record = await store.get(session.clientId);
-    if (!record || record.revoked) return null;
+  // Trust-boundary re-check (audit 2026-11-15; guard-hardened 2026-12-14,
+  // D3): the access record can be revoked or deleted while the session
+  // cookie is still live, and the sliding session is NOT invalidated by
+  // either. One shared rule decides: clientId present, record alive, not
+  // revoked by record or guard, not predating a password reset. A legacy
+  // client session without a clientId is treated as signed out — fail
+  // closed, never open.
+  if ((session.kind ?? 'admin') === 'client') {
+    const live = await resolveLiveClientRecord(
+      ctx.env.SESSION_KV,
+      await resolveEncryptionKey(ctx.env),
+      session,
+    );
+    if (!live) return null;
   }
   return {
     client: new GitHubClient(session.githubToken),

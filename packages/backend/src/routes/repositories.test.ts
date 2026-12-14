@@ -166,6 +166,40 @@ describe('repository contents route', () => {
   });
 });
 
+/** Creates a LIVE client access record and a session bound to it
+ * (audit 2026-12-14, D3: legacy sessions without a clientId are now
+ * signed out, so tests exercising client behavior need a real access). */
+async function liveClientSession(
+  kv: KVNamespace,
+  sessions: SessionManager,
+  token = 'ghp_client-github-token',
+  ownerLogin: string | null = 'octocat',
+): Promise<string> {
+  const store = new ClientStore(kv, KEY);
+  await store.create({
+    clientId: 'acme-corp',
+    label: 'ACME Corp',
+    repo: { owner: 'octocat', repo: 'site' },
+    createdBy: 'octocat',
+    passwordHash: 'hash',
+    salt: 'salt',
+    githubToken: await store.encryptGitHubToken(token),
+    createdAt: '2026-12-14T00:00:00Z',
+    lastUsedAt: null,
+    revoked: false,
+    failedAttempts: 0,
+    lockedUntil: null,
+  });
+  return sessions.createClientSession(
+    token,
+    { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+    { owner: 'octocat', repo: 'site' },
+    ownerLogin,
+    null,
+    'acme-corp',
+  );
+}
+
 describe('raw asset proxy route', () => {
   let ctx: RouteContext;
   let adminSession: string;
@@ -181,11 +215,7 @@ describe('raw asset proxy route', () => {
       name: 'Octocat',
       avatarUrl: null,
     });
-    clientSession = await sessions.createClientSession(
-      'ghp_client-github-token',
-      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-    );
+    clientSession = await liveClientSession(kv, sessions);
   });
 
   afterEach(() => {
@@ -334,11 +364,11 @@ describe('session purge middleware', () => {
     );
 
     const sessions = new SessionManager(kv, KEY);
-    const clientSession = await sessions.createClientSession(
-      ADMIN_TOKEN,
-      { id: 0, login: 'ACME', name: 'ACME', avatarUrl: null },
-      { owner: 'octocat', repo: 'site' },
-    );
+    const clientSession = await liveClientSession(kv, sessions, ADMIN_TOKEN);
+    // Baseline after setup: creating the live access clears any stale guard
+    // key, which the delete-tracking mock records — the assertion below is
+    // about deletes made DURING the request.
+    const deletesBefore = deletedKeys.length;
 
     const response = await handleApiRequest(
       '/api/repositories/octocat/site/pages',
@@ -353,7 +383,7 @@ describe('session purge middleware', () => {
     // No marker and no KV delete: the client's own login survives so the UI
     // can explain the problem instead of bouncing to the sign-in screen.
     expect(response.headers.get('x-cms-github-token-invalid')).toBeNull();
-    expect(deletedKeys).toHaveLength(0);
+    expect(deletedKeys.slice(deletesBefore)).toHaveLength(0);
     expect(await sessions.getSession(clientSession)).not.toBeNull();
   });
 

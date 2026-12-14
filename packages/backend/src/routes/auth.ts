@@ -67,6 +67,7 @@ import {
   isOperatorLogin,
   platformOAuthClient,
   resolveEncryptionKey,
+  resolveLiveClientRecord,
   verifyPassword,
 } from '../services/auth';
 import { PlatformOAuthError } from '../services/auth';
@@ -97,6 +98,12 @@ const LOCK_DURATION_MS = 15 * 60 * 1000;
  * refresh racing a failed attempt can drop or resurrect a counter update
  * exactly like a parallel attempt does. The per-IP rate limit remains the
  * real enforcement for this race class too.
+ *
+ * That same last-write-wins is exactly what used to undo a REVOKE: a client
+ * login in flight reads a pre-revoke copy and merges its `revoked: false`
+ * back over the admin's revoke (audit 2026-12-14, B7). Revocation therefore
+ * also writes a guard record the login path never touches (D3,
+ * services/auth/clients.ts).
  */
 
 /**
@@ -592,17 +599,19 @@ export const authRoutes = {
       // Client sessions also report the LIVE review-mode flag (an admin
       // toggle applies on the next page load, not just at sign-in).
       let reviewRequired: boolean | null = null;
-      if ((session.kind ?? 'admin') === 'client' && session.clientId) {
-        const store = new ClientStore(ctx.env.SESSION_KV, await resolveEncryptionKey(ctx.env));
-        const record = await store.get(session.clientId);
-        // Trust-boundary re-check, same as the repositories/deploy routes
-        // (audit 2026-11-15 follow-up): a revoked or deleted access must not
-        // keep presenting a live session — answer as signed out so the
-        // frontend shows the sign-in screen instead of a working client UI.
-        if (!record || record.revoked) {
+      if ((session.kind ?? 'admin') === 'client') {
+        // One shared rule (D3): clientId present, record alive, not revoked
+        // by record or guard, not predating a password reset. A legacy client
+        // session without a clientId is signed out — fail closed.
+        const live = await resolveLiveClientRecord(
+          ctx.env.SESSION_KV,
+          await resolveEncryptionKey(ctx.env),
+          session,
+        );
+        if (!live) {
           return json(null);
         }
-        reviewRequired = record.requireApproval === true;
+        reviewRequired = live.requireApproval === true;
       }
       const info: SessionInfo = {
         user: session.user,
