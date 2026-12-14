@@ -87,6 +87,8 @@ Every slot in `wrangler.toml` is commented. `docs/deployment.md` covers the same
 
 Your `wrangler.toml` is your file — it holds your Worker name, KV ids, and client id, and releases never overwrite it (keep the folder; back it up). To update the CMS: download the new `nomad-cms.worker.js` from the Releases page, replace the old one in your bundle folder, and run `npx wrangler deploy`. All data — sessions, client accesses, platform connections — lives in your KV namespace and survives updates.
 
+The bundle's `wrangler.toml` also carries a daily `[triggers]` cron (04:17 UTC) that rotates GitHub grants nearing expiry, so a dormant login never loses its token. It ships with the template — no extra step is needed; just keep the `[triggers]` block when you edit the file.
+
 ## Troubleshooting
 
 | Symptom | What it means | Fix |

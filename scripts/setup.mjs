@@ -44,10 +44,15 @@ import {
 } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-/** Pin parsed-output stability (deploy URL / KV ids); bump deliberately. */
-const WRANGLER_VERSION = '4.124.0';
+/**
+ * Pin parsed-output stability (deploy URL / KV ids); bump deliberately.
+ * Exported so the smoke script spawns the exact version the installer
+ * uses (audit 2026-12-14) — importing this module must NOT run the
+ * installer, hence the main-module guard below.
+ */
+export const WRANGLER_VERSION = '4.124.0';
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const tomlPath = join(scriptDir, 'wrangler.toml');
 const workerPath = join(scriptDir, 'nomad-cms.worker.js');
@@ -378,6 +383,9 @@ async function main() {
   log('  configured later inside the CMS: Settings → Hosting platforms.');
 }
 
-main().catch((error) => {
-  fail(error instanceof Error ? error.stack : String(error));
-});
+// Run only as the main module (`node setup.mjs`), never when imported.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    fail(error instanceof Error ? error.stack : String(error));
+  });
+}

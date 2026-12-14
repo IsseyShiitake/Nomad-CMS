@@ -12,11 +12,16 @@
 import type { Env } from './env';
 import { jsonError } from './core/http';
 import { handleApiRequest } from './routes';
+import { scheduled } from './scheduled';
 import { serveEmbedded } from './single/embedded';
 import { embeddedAssets } from 'virtual:embedded-assets';
 
 /** Main fetch handler for the single-file Worker. */
 export default {
+  // The daily grant keep-alive cron — the same handler as the monorepo
+  // build (audit 2026-12-14): the bundle's wrangler.toml carries the
+  // [triggers] cron, so a dormant login never lapses here either.
+  scheduled,
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
