@@ -17,8 +17,10 @@ const KEY = 'oDUtY2LrlmkJi0/WHDoEwY9ZfUOFYaFV9qE3QBFLZ7Q=';
 /** Minimal in-memory KVNamespace mock. */
 function mockKv() {
   const store = new Map<string, string>();
+  const puts: string[] = [];
   const kv = {
     put: async (key: string, value: string) => {
+      puts.push(key);
       store.set(key, value);
     },
     get: async (key: string) => store.get(key) ?? null,
@@ -26,7 +28,7 @@ function mockKv() {
       store.delete(key);
     },
   } as unknown as KVNamespace;
-  return { kv, store };
+  return { kv, store, puts };
 }
 
 function makeEnv(kv: KVNamespace): Env {
@@ -364,6 +366,111 @@ describe('deploy pipeline end to end', () => {
     expect(files[0]!.path).toBe('index.html');
     expect(String(fetchSpy.mock.calls[0]![0])).toContain(
       'https://api.github.com/repos/octocat/site/contents',
+    );
+  });
+});
+
+// Inserted at describe level via a new top-level describe to keep the
+// harness reuse simple: same env/sessions, its own beforeEach.
+describe('deploy pipeline: token-invalid marking (audit 2026-12-14)', () => {
+  let env: Env;
+  let adminSession: string;
+  let fetchSpy: Mock;
+  let kvStore: Map<string, string>;
+  let kvPuts: string[];
+
+  beforeEach(async () => {
+    const { kv, store, puts } = mockKv();
+    kvStore = store;
+    kvPuts = puts;
+    env = makeEnv(kv);
+    const sessions = new SessionManager(kv, KEY);
+    adminSession = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const call = (path: string, init: RequestInit = {}): Promise<Response> =>
+    handleApiRequest(
+      path,
+      new Request(`https://cms.example.com${path}`, {
+        ...init,
+        headers: {
+          Cookie: `__Host-cms_session=${adminSession}`,
+          'X-CSRF-Token': 'x',
+          ...(init.headers as Record<string, string> | undefined),
+        },
+      }),
+      env,
+    );
+
+  it('a 401 during publish marks the token invalid without rewriting the credential', async () => {
+    // Connect Cloudflare (verify + store) — the credential write.
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify(CF_PROJECTS), { status: 200 }));
+    const connected = await handleApiRequest(
+      '/api/deploy/connections/cloudflare',
+      new Request('https://cms.example.com/api/deploy/connections/cloudflare', {
+        method: 'POST',
+        headers: {
+          Cookie: `__Host-cms_session=${adminSession}`,
+          'X-CSRF-Token': 'x',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ token: 'cf-secret', accountId: 'acc-1' }),
+      }),
+      env,
+    );
+    expect(connected.status).toBe(201);
+    const credentialPutsBefore = kvPuts.filter((k) => k === 'deploy:octocat:cloudflare').length;
+
+    // Publish: link resolution succeeds, the deploy POST answers 401.
+    fetchSpy
+      .mockResolvedValueOnce(new Response(JSON.stringify(CF_PROJECTS), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 1,
+            name: 'site',
+            full_name: 'octocat/site',
+            default_branch: 'main',
+            private: false,
+            html_url: '',
+            updated_at: '',
+            owner: { login: 'octocat', avatar_url: null },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));
+    const publish = await call('/api/deploy/links/octocat/site/publish', { method: 'POST' });
+    // Zero deployments + one failure answers publish_failed (502).
+    expect(publish.status).toBe(502);
+    const parsed = (await publish.json()) as { error: { code: string; message: string } };
+    expect(parsed.error.code).toBe('publish_failed');
+    expect(parsed.error.message).toContain('cloudflare');
+
+    // The token is marked invalid — through the STATUS key only: the
+    // credential record is never rewritten by the marking (audit
+    // 2026-12-14; the old touch() rewrote the whole record).
+    const record = JSON.parse(kvStore.get('deploy:octocat:cloudflare')!) as {
+      tokenInvalid?: boolean;
+    };
+    expect(record.tokenInvalid).toBeUndefined();
+    const status = JSON.parse(kvStore.get('deploy-status:octocat:cloudflare')!) as {
+      tokenInvalid: boolean;
+    };
+    expect(status.tokenInvalid).toBe(true);
+    expect(kvPuts.filter((k) => k === 'deploy:octocat:cloudflare')).toHaveLength(
+      credentialPutsBefore,
     );
   });
 });

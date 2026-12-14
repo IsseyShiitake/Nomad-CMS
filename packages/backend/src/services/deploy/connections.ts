@@ -8,13 +8,29 @@
  * the admin's GitHub login: each administrator connects their own platform
  * accounts, and publishing rides the connection of the admin whose repo
  * link is being used.
+ *
+ * Status fields (lastUsedAt, tokenInvalid) live on their OWN key
+ * (prefix `deploy-status:`, audit 2026-12-14): touch() writes only that
+ * key and never reads or writes a token, so a status write can never
+ * revert a token pair a concurrent refresh just stored — the old touch()
+ * wrote the whole record it had read back, and a publish overlapping a
+ * refresh while the token was expiring silently reverted the new pair.
  */
 
 import type { DeployConnection, DeployPlatform } from '@cms/shared';
 import { decryptSecret, encryptSecret, importAesKey } from '../auth/crypto';
 
-/** KV key prefix for platform connections. */
+/** KV key prefix for platform connections (credentials only). */
 const PREFIX = 'deploy:';
+
+/** KV key prefix for per-connection status (no secrets). */
+const STATUS_PREFIX = 'deploy-status:';
+
+/** The mutable status of one connection — kept away from the credentials. */
+interface ConnectionStatus {
+  lastUsedAt?: string;
+  tokenInvalid?: boolean;
+}
 
 /** A stored platform connection record. */
 export interface ConnectionRecord {
@@ -64,12 +80,23 @@ export class ConnectionStore {
     return `${PREFIX}${owner}:${platform}`;
   }
 
-  /** Stores (or replaces) a connection, encrypting the token. */
+  /** KV key for one connection's status (lastUsedAt, tokenInvalid). */
+  private statusKey(owner: string, platform: DeployPlatform): string {
+    return `${STATUS_PREFIX}${owner}:${platform}`;
+  }
+
+  /**
+   * Stores (or replaces) a connection's credentials, encrypting the tokens.
+   * Status fields are NEVER written (audit 2026-12-14): an existing status
+   * key is left untouched, so a reconnect or refresh cannot clobber the
+   * connection's tracked state — and cannot resurrect a stale one either.
+   */
   async put(record: Omit<ConnectionRecord, 'token'> & { token: string }): Promise<void> {
+    const { lastUsedAt: _lastUsedAt, tokenInvalid: _tokenInvalid, ...credentials } = record;
     await this.kv.put(
       this.key(record.owner, record.platform),
       JSON.stringify({
-        ...record,
+        ...credentials,
         token: await encryptSecret(await this.getKey(), record.token),
         // Encrypt the refresh token when present; never store it in the clear.
         ...(record.refreshToken
@@ -99,30 +126,61 @@ export class ConnectionStore {
       // than surfacing a partial record.
       return null;
     }
+    // Merge the status key over the record's own values (audit 2026-12-14).
+    // When the status key is absent — including pre-audit records that
+    // carry the values inline — the record's own (legacy) values stand.
+    const statusRaw = await this.kv.get(this.statusKey(owner, platform));
+    if (statusRaw) {
+      try {
+        const status = JSON.parse(statusRaw) as ConnectionStatus;
+        if ('lastUsedAt' in status) parsed.lastUsedAt = status.lastUsedAt ?? null;
+        if ('tokenInvalid' in status) parsed.tokenInvalid = status.tokenInvalid ?? false;
+      } catch {
+        // A corrupt status key falls back to the record's own values.
+      }
+    }
+    parsed.lastUsedAt = parsed.lastUsedAt ?? null;
+    parsed.tokenInvalid = parsed.tokenInvalid ?? false;
     return parsed;
   }
 
-  /** Deletes a connection. */
+  /** Deletes a connection — the status key dies with the credential, so
+   * a reconnect never inherits the old token-invalid flag. */
   async delete(owner: string, platform: DeployPlatform): Promise<boolean> {
     const existing = await this.get(owner, platform);
     if (!existing) return false;
     await this.kv.delete(this.key(owner, platform));
+    await this.kv.delete(this.statusKey(owner, platform));
     return true;
   }
 
-  /** Marks the last-use timestamp and token-validity flag. */
+  /**
+   * Marks the last-use timestamp and token-validity flag. Writes ONLY the
+   * status key and never reads or writes a token (audit 2026-12-14): the
+   * old whole-record write-back could revert a token pair a concurrent
+   * refresh had just stored.
+   */
   async touch(
     owner: string,
     platform: DeployPlatform,
     patch: { lastUsedAt?: string; tokenInvalid?: boolean },
   ): Promise<void> {
-    const existing = await this.get(owner, platform);
-    if (!existing) return;
-    await this.put({
-      ...existing,
+    const key = this.statusKey(owner, platform);
+    let status: ConnectionStatus = {};
+    const raw = await this.kv.get(key);
+    if (raw) {
+      try {
+        status = JSON.parse(raw) as ConnectionStatus;
+      } catch {
+        status = {}; // a corrupt status key starts fresh
+      }
+    }
+    const next: ConnectionStatus = {
+      ...status,
       ...('lastUsedAt' in patch ? { lastUsedAt: patch.lastUsedAt! } : {}),
       ...('tokenInvalid' in patch ? { tokenInvalid: patch.tokenInvalid! } : {}),
-    });
+    };
+    await this.kv.put(key, JSON.stringify(next));
   }
 
   /** Strips the secret for API responses. */
