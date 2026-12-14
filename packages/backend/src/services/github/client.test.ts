@@ -294,3 +294,103 @@ describe('GitHubClient.updatePullRequestBranch', () => {
     expect('expected_head_sha' in body).toBe(false);
   });
 });
+
+describe('GitHubClient.uploadImage base64 encoding (audit 2026-12-14)', () => {
+  // The Workers Free plan allows ~10 ms of CPU per request. The JS
+  // chunked-btoa encoder spends that whole budget at ~300 KB; the runtime's
+  // native Uint8Array.prototype.toBase64 is ~an order of magnitude faster,
+  // so the client must use it whenever it exists and fall back to the loop
+  // only when it does not. Both paths must produce identical standard
+  // base64 (padded, no line breaks).
+  const MiB = 1024 * 1024;
+
+  /** Fills a buffer with a non-trivial byte pattern. */
+  function patternedBytes(length: number): Uint8Array {
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = (i * 7 + 13) % 256;
+    }
+    return bytes;
+  }
+
+  /** Stubs the contents-PUT answer uploadImage expects. */
+  function stubPutOk(fetchSpy: Mock, size: number) {
+    fetchSpy.mockReset();
+    fetchSpy.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          content: {
+            path: 'images/pic.png',
+            name: 'pic.png',
+            size,
+            sha: 'sha-put',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('uses the native Uint8Array.prototype.toBase64 when it is a function', async () => {
+    const proto = Uint8Array.prototype as unknown as { toBase64?: () => string };
+    const nativeAvailable = typeof proto.toBase64 === 'function';
+    if (!nativeAvailable) {
+      // Simulate the Workers runtime's method so the dispatch is exercised.
+      proto.toBase64 = function (this: Uint8Array) {
+        return Buffer.from(this).toString('base64');
+      };
+    }
+    const toBase64Spy = vi.spyOn(proto, 'toBase64');
+
+    const fetchSpy: Mock = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const bytes = patternedBytes(MiB);
+      const expected = Buffer.from(bytes).toString('base64');
+      stubPutOk(fetchSpy, bytes.length);
+
+      const client = new GitHubClient('ghp_test');
+      await client.uploadImage('octocat', 'site', 'images/pic.png', bytes, 'image/png', 'msg');
+
+      expect(toBase64Spy).toHaveBeenCalled();
+      const body = JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)) as { content: string };
+      expect(body.content).toBe(expected);
+    } finally {
+      toBase64Spy.mockRestore();
+      if (!nativeAvailable) {
+        delete proto.toBase64;
+      }
+    }
+  });
+
+  it('falls back to the chunked loop when toBase64 is absent, with identical output', async () => {
+    const proto = Uint8Array.prototype as unknown as { toBase64?: () => string };
+    const nativeAvailable = typeof proto.toBase64 === 'function';
+    if (nativeAvailable) {
+      proto.toBase64 = undefined as unknown as () => string;
+    }
+
+    const fetchSpy: Mock = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const bytes = patternedBytes(MiB);
+      const expected = Buffer.from(bytes).toString('base64');
+      stubPutOk(fetchSpy, bytes.length);
+
+      const client = new GitHubClient('ghp_test');
+      await client.uploadImage('octocat', 'site', 'images/pic.png', bytes, 'image/png', 'msg');
+
+      const body = JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)) as { content: string };
+      expect(body.content).toBe(expected);
+    } finally {
+      if (nativeAvailable) {
+        delete proto.toBase64;
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+});

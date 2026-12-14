@@ -282,3 +282,56 @@ describe('ElementEditor inline-markup warning', () => {
     expect(screen.queryByText(/contains a link/i)).toBeNull();
   });
 });
+
+describe('ElementEditor file size gate (audit 2026-12-14, D7)', () => {
+  it('rejects a 1 MiB + 1 byte pick with imageTooLarge and never queues it', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const tooLarge = new File([new Uint8Array(1024 * 1024 + 1)], 'photo.png', {
+      type: 'image/png',
+    });
+    fireEvent.change(picker, { target: { files: [tooLarge] } });
+
+    expect(screen.getByText('Image must be 1 MiB or smaller.')).not.toBeNull();
+    expect(callbacks.onImageFile).not.toHaveBeenCalled();
+  });
+
+  it('still queues a file at exactly 1 MiB', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const atLimit = new File([new Uint8Array(1024 * 1024)], 'photo.png', {
+      type: 'image/png',
+    });
+    fireEvent.change(picker, { target: { files: [atLimit] } });
+
+    expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', atLimit);
+  });
+});

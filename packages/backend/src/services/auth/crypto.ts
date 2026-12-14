@@ -7,6 +7,14 @@
  */
 
 import type { Env } from '../../env';
+import { bytesToBase64 } from '../../core/encoding';
+
+// One encoder everywhere (core/encoding: the native
+// `Uint8Array.prototype.toBase64` when the runtime provides it, the
+// chunked-btoa loop otherwise) so large payloads never spend the Free
+// plan's CPU budget in a JS loop. Re-exported here because password.ts
+// and the stores import it from this module.
+export { bytesToBase64 };
 
 /** AES-GCM IV length in bytes. */
 const IV_BYTES = 12;
@@ -17,16 +25,6 @@ const KEY_BYTES = 32;
 /** Decodes a base64 string into a byte array. */
 export function base64ToBytes(value: string): Uint8Array {
   return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
-}
-
-/** Encodes a byte array into a base64 string. */
-export function bytesToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
 }
 
 /**

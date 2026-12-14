@@ -29,6 +29,7 @@ import type {
 import {
   CMS_PLACEHOLDER_IMAGE_SRC,
   MAX_IMAGE_BYTES,
+  MAX_PAGE_BYTES,
   safePagePath,
   safeAssetPath,
   sanitizeImageFileName,
@@ -653,13 +654,13 @@ export const repositoryRoutes = {
         );
       }
 
-      // Mirror the image route's pre-read gate: reject a declared body far
+      // Mirror the upload routes' pre-read gate: reject a declared body far
       // larger than any page could need before buffering it into memory.
       // The small envelope slack matches the image route so a page at the
       // exact limit is judged by the authoritative byte gate below, not by
       // its JSON wrapper.
       const declaredLength = Number.parseInt(request.headers.get('Content-Length') ?? '', 10);
-      if (Number.isFinite(declaredLength) && declaredLength > MAX_IMAGE_BYTES + 1024 * 1024) {
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_PAGE_BYTES + 1024 * 1024) {
         return jsonError('invalid_content', 'Page content is too large', 413);
       }
 
@@ -674,7 +675,7 @@ export const repositoryRoutes = {
         return jsonError('invalid_content', 'Page content is required', 400);
       }
       // Byte-accurate gate (string length undercounts multi-byte characters).
-      if (new TextEncoder().encode(content).byteLength > MAX_IMAGE_BYTES) {
+      if (new TextEncoder().encode(content).byteLength > MAX_PAGE_BYTES) {
         return jsonError('invalid_content', 'Page content is too large', 413);
       }
 
@@ -853,7 +854,7 @@ export const repositoryRoutes = {
         Number.isFinite(declaredLength) &&
         declaredLength > MAX_IMAGE_BYTES + 1024 * 1024
       ) {
-        return jsonError('file_too_large', 'Image must be 10 MiB or smaller', 413);
+        return jsonError('file_too_large', `Image must be ${MAX_IMAGE_BYTES / (1024 * 1024)} MiB or smaller`, 413);
       }
       try {
         const formData = await request.formData();
@@ -877,12 +878,12 @@ export const repositoryRoutes = {
         // body into isolate memory. The post-read byteLength check below
         // remains authoritative (a declared size can lie).
         if (typeof file.size === 'number' && file.size > MAX_IMAGE_BYTES) {
-          return jsonError('file_too_large', 'Image must be 10 MiB or smaller', 413);
+          return jsonError('file_too_large', `Image must be ${MAX_IMAGE_BYTES / (1024 * 1024)} MiB or smaller`, 413);
         }
 
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (bytes.byteLength > MAX_IMAGE_BYTES) {
-          return jsonError('file_too_large', 'Image must be 10 MiB or smaller', 413);
+          return jsonError('file_too_large', `Image must be ${MAX_IMAGE_BYTES / (1024 * 1024)} MiB or smaller`, 413);
         }
         const safeName = sanitizeImageFileName(file.name);
         if (!safeName) {

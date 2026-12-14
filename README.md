@@ -108,7 +108,7 @@ Your `wrangler.toml` is your file — it holds your Worker name, KV ids, and cli
 
 **Can I run two instances on one account?** Yes — different Worker names. The setup script namespaces the KV storage per instance automatically.
 
-**How much does it cost?** The free tiers of Cloudflare Workers/KV are enough for personal use.
+**How much does it cost?** The free tiers of Cloudflare Workers/KV are enough for personal use. Note that the Workers Free plan allows ~10 ms of CPU per request, which is why photo uploads are limited to **1 MiB** (`MAX_IMAGE_BYTES` in `packages/shared/src/path.ts`); HTML pages keep a 10 MiB limit. On a Paid plan an operator can raise `MAX_IMAGE_BYTES` and rebuild.
 
 ## Security model
 

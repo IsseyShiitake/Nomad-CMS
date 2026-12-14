@@ -860,3 +860,87 @@ describe('session purge on every route family (audit 2026-11-15)', () => {
     expect(await sessions.getSession(adminSession)).toBeNull();
   });
 });
+
+describe('upload size gates (audit 2026-12-14, D7)', () => {
+  const MiB = 1024 * 1024;
+
+  async function adminCtx(): Promise<{ ctx: RouteContext; session: string }> {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    const session = await sessions.createSession(ADMIN_TOKEN, {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    return { ctx, session };
+  }
+
+  it('rejects a 1 MiB + 1 byte image upload with 413 file_too_large mentioning 1 MiB', async () => {
+    const { ctx, session } = await adminCtx();
+    const fetchSpy = vi.fn(async () => new Response('{"message":"unmocked"}', { status: 500 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const bytes = new Uint8Array(MiB + 1);
+      const response = await repositoryRoutes.handle(
+        '/octocat/site/images',
+        new Request('http://localhost/api/repositories/octocat/site/images', {
+          method: 'POST',
+          headers: {
+            Cookie: `__Host-cms_session=${session}`,
+            'X-CSRF-Token': 'x',
+            'Content-Type': 'multipart/form-data; boundary=x',
+          },
+          body: formDataWithPng(bytes),
+        }),
+        ctx,
+      );
+
+      expect(response.status).toBe(413);
+      const body = await errorBody(response);
+      expect(body.error?.code).toBe('file_too_large');
+      expect(body.error?.message).toContain('1 MiB');
+      // The rejection happens before any upstream call.
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('lets a 5 MiB page save pass the size gates', async () => {
+    const { ctx, session } = await adminCtx();
+    const fetchSpy = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            content: { path: 'index.html', name: 'index.html', size: 5 * MiB, sha: 'sha-save' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const content = '<p>' + 'a'.repeat(5 * MiB) + '</p>';
+      const response = await repositoryRoutes.handle(
+        '/octocat/site/pages/index.html',
+        new Request('http://localhost/api/repositories/octocat/site/pages/index.html', {
+          method: 'PUT',
+          headers: {
+            Cookie: `__Host-cms_session=${session}`,
+            'X-CSRF-Token': 'x',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ content }),
+        }),
+        ctx,
+      );
+
+      expect(response.status).toBe(200);
+      const payload = await data<{ success: boolean }>(response);
+      expect(payload.success).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
