@@ -311,7 +311,6 @@ export const authRoutes = {
     // __Host- cookie without Secure is silently rejected by the browser and
     // login breaks with no error. Only an explicit plain-http URI (local
     // development) opts out — the browser would reject Secure over http.
-    const httpsDeployment = !/^http:\/\//i.test(ctx.env.GITHUB_REDIRECT_URI.trim());
     const allowCrossOrigin = isCredentialedCorsEnabled(ctx.env);
     // GET /authorize — build the GitHub OAuth authorize URL with a fresh,
     // server-issued state stored in KV (10-minute TTL). The frontend just
@@ -429,7 +428,7 @@ export const authRoutes = {
           headers: {
             'Content-Type': 'application/json',
             'Cache-Control': 'no-store',
-            'Set-Cookie': sessionCookie(httpsDeployment, token, SESSION_TTL_SECONDS, allowCrossOrigin),
+            'Set-Cookie': sessionCookie(token, SESSION_TTL_SECONDS, allowCrossOrigin),
           },
         });
       } catch (error) {
@@ -577,7 +576,7 @@ export const authRoutes = {
         headers: {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
-          'Set-Cookie': sessionCookie(httpsDeployment, token, SESSION_TTL_SECONDS, allowCrossOrigin),
+          'Set-Cookie': sessionCookie(token, SESSION_TTL_SECONDS, allowCrossOrigin),
         },
       });
     }
@@ -626,7 +625,7 @@ export const authRoutes = {
         headers: {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
-          'Set-Cookie': sessionCookie(httpsDeployment, token, SESSION_TTL_SECONDS, allowCrossOrigin),
+          'Set-Cookie': sessionCookie(token, SESSION_TTL_SECONDS, allowCrossOrigin),
         },
       });
     }
@@ -642,7 +641,7 @@ export const authRoutes = {
         headers: {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
-          'Set-Cookie': clearSessionCookie(httpsDeployment, allowCrossOrigin),
+          'Set-Cookie': clearSessionCookie(allowCrossOrigin),
         },
       });
     }

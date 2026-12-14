@@ -272,24 +272,24 @@ describe('operator pinning (instance_locked)', () => {
 });
 
 describe('cookie deployment mode', () => {
-  it('sets Lax+Secure for same-origin https deployments (no CORS allowlist)', () => {
-    const cookie = sessionCookie(true, 'tok', 3600, false);
+  it('sets Lax+Secure for same-origin deployments (no CORS allowlist)', () => {
+    const cookie = sessionCookie('tok', 3600, false);
     expect(cookie).toContain('__Host-cms_session=');
     expect(cookie).toContain('SameSite=Lax');
     expect(cookie).toContain('Secure');
     expect(cookie).not.toContain('SameSite=None');
   });
 
-  it('sets None+Secure for https deployments with a CORS allowlist', () => {
-    const cookie = sessionCookie(true, 'tok', 3600, true);
+  it('sets None+Secure for deployments with a CORS allowlist', () => {
+    const cookie = sessionCookie('tok', 3600, true);
     expect(cookie).toContain('SameSite=None');
     expect(cookie).toContain('Secure');
   });
 
-  it('sets Lax without Secure for plain-http local development', () => {
-    const cookie = sessionCookie(false, 'tok', 3600, false);
+  it('keeps Secure for plain-http local development (localhost is a secure context)', () => {
+    const cookie = sessionCookie('tok', 3600, false);
     expect(cookie).toContain('SameSite=Lax');
-    expect(cookie).not.toContain('Secure');
+    expect(cookie).toContain('Secure');
   });
 });
 
@@ -358,24 +358,27 @@ describe('client-login Secure default (audit 2026-11-16 F2)', () => {
     expect(response.headers.get('Set-Cookie') ?? '').toContain('Secure');
   });
 
-  it('omits Secure only for an explicit plain-http redirect URI', async () => {
+  it('keeps Secure for an explicit plain-http redirect URI (localhost accepts Secure)', async () => {
     await seedClient();
     const response = await loginWithRedirectUri('http://localhost:5173/auth/callback');
     expect(response.status).toBe(200);
     const cookie = response.headers.get('Set-Cookie') ?? '';
     expect(cookie).toContain('__Host-cms_session=');
-    expect(cookie).not.toContain('Secure');
+    // Browsers reject a __Host- cookie WITHOUT Secure even over http on
+    // localhost — dropping it made the documented local setup unable to
+    // keep a login (audit 2026-12-14).
+    expect(cookie).toContain('Secure');
   });
 
-  it('treats the http scheme case-insensitively (RFC 3986)', async () => {
+  it('treats the http scheme case-insensitively (RFC 3986) and still sets Secure', async () => {
     await seedClient();
-    // URI schemes are case-insensitive, so an uppercase HTTP:// dev URI
-    // is still plain http: Secure there would be rejected by the browser.
+    // The URI's scheme no longer influences the cookie: localhost is a
+    // secure-context host and accepts (requires) Secure __Host- cookies.
     const response = await loginWithRedirectUri('HTTP://localhost:5173/auth/callback');
     expect(response.status).toBe(200);
     const cookie = response.headers.get('Set-Cookie') ?? '';
     expect(cookie).toContain('__Host-cms_session=');
-    expect(cookie).not.toContain('Secure');
+    expect(cookie).toContain('Secure');
   });
 
   it('sets the 400-day sliding max-age on the session cookie', async () => {
@@ -1404,5 +1407,86 @@ describe('KV budget: hashed keys, anonymous reads, cheap logout (audit 2026-12-1
     expect(c1.length).toBeGreaterThan(0);
     // The self-provisioned key was stored for the next cold isolate.
     expect(raw3.get('bootstrap:session-key')).toBeDefined();
+  });
+});
+
+describe('the session cookie is always Secure (audit 2026-12-14)', () => {
+  let kv: KVNamespace;
+  let ctx: RouteContext;
+
+  beforeEach(async () => {
+    ({ kv } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    const salt = generateSalt();
+    const store = new ClientStore(kv, KEY);
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: await hashPassword('client-password-1', salt),
+      salt,
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+  });
+
+  /** Asserts the full __Host- contract on a Set-Cookie value. */
+  function expectHostCookieContract(cookie: string): void {
+    expect(cookie).toContain('__Host-cms_session=');
+    expect(cookie).toContain('Secure');
+    expect(cookie).toContain('HttpOnly');
+    expect(cookie).toContain('Path=/');
+    expect(cookie).not.toContain('Domain=');
+  }
+
+  it('a client login over a plain-http localhost deployment sets the full contract', async () => {
+    const response = await authRoutes.handle(
+      '/client-login',
+      new Request('http://localhost:8787/api/auth/client-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId: 'acme-corp', password: 'client-password-1' }),
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expectHostCookieContract(response.headers.get('Set-Cookie') ?? '');
+  });
+
+  it('a /session refresh keeps the full contract over plain http', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const token = await sessions.createSession('ghp_admin', {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const response = await authRoutes.handle(
+      '/session',
+      new Request('http://localhost:8787/api/auth/session', {
+        headers: { Cookie: `__Host-cms_session=${token}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expectHostCookieContract(response.headers.get('Set-Cookie') ?? '');
+  });
+
+  it('logout clearing keeps the full contract over plain http', async () => {
+    const response = await authRoutes.handle(
+      '/logout',
+      new Request('http://localhost:8787/api/auth/logout', {
+        method: 'POST',
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expectHostCookieContract(response.headers.get('Set-Cookie') ?? '');
+    expect(response.headers.get('Set-Cookie')).toContain('Max-Age=0');
   });
 });

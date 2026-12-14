@@ -90,18 +90,21 @@ export function readSessionToken(request: Request): string | null {
 }
 
 /**
- * Builds the cookie attribute suffix from the deployment mode and CORS
- * configuration: SameSite=None only when a credentialed cross-origin
- * allowlist is actually configured (it requires Secure); otherwise Lax,
- * which keeps cross-site requests from carrying the session cookie.
- * Secure is added for https deployments regardless of the individual
- * request's scheme, so Flexible-SSL or proxied plain-http requests never
- * downgrade the flags; plain-http local development drops it (the browser
- * would reject a Secure cookie over http).
+ * Builds the cookie attribute suffix: SameSite=None only when a
+ * credentialed cross-origin allowlist is actually configured (it requires
+ * Secure); otherwise Lax, which keeps cross-site requests from carrying
+ * the session cookie.
+ *
+ * Secure is ALWAYS appended (audit 2026-12-14): the cookie is a __Host-
+ * cookie, and browsers reject a __Host- cookie WITHOUT Secure — including
+ * over plain http on localhost and 127.0.0.1, which are secure-context
+ * hosts and accept Secure cookies. The old rule dropped Secure for
+ * plain-http deployments on the false belief that browsers would reject
+ * it, which made the documented local setup unable to keep a login at all.
  */
-function cookieAttributes(httpsDeployment: boolean, allowCrossOrigin: boolean): string {
+function cookieAttributes(allowCrossOrigin: boolean): string {
   const sameSite = allowCrossOrigin ? 'SameSite=None' : 'SameSite=Lax';
-  return httpsDeployment ? `${sameSite}; Secure` : 'SameSite=Lax';
+  return `${sameSite}; Secure`;
 }
 
 /** True when a credentialed CORS allowlist is configured (split-domain). */
@@ -109,22 +112,14 @@ export function isCredentialedCorsEnabled(env: Env): boolean {
   return Boolean(env.ALLOWED_ORIGINS && env.ALLOWED_ORIGINS.trim());
 }
 
-/** Builds a Set-Cookie value for the session token (HttpOnly). */
-export function sessionCookie(
-  httpsDeployment: boolean,
-  token: string,
-  maxAge: number,
-  allowCrossOrigin: boolean,
-): string {
-  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; ${cookieAttributes(httpsDeployment, allowCrossOrigin)}; Max-Age=${maxAge}`;
+/** Builds a Set-Cookie value for the session token (HttpOnly, always Secure). */
+export function sessionCookie(token: string, maxAge: number, allowCrossOrigin: boolean): string {
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; ${cookieAttributes(allowCrossOrigin)}; Max-Age=${maxAge}`;
 }
 
 /** Builds a Set-Cookie value that clears the session cookie. */
-export function clearSessionCookie(
-  httpsDeployment: boolean,
-  allowCrossOrigin: boolean,
-): string {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; ${cookieAttributes(httpsDeployment, allowCrossOrigin)}; Max-Age=0`;
+export function clearSessionCookie(allowCrossOrigin: boolean): string {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; ${cookieAttributes(allowCrossOrigin)}; Max-Age=0`;
 }
 
 /**

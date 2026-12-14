@@ -229,6 +229,11 @@ optional connection.)
 account can access. One instance per *person* is the design; multiple
 instances per account are fine (distinct Worker names).
 
+> **Local development must use `localhost` or `127.0.0.1`.** The session
+cookie is a `__Host-` cookie and is always `Secure`; over plain http,
+browsers only accept that on localhost and 127.0.0.1 — any other http
+host silently drops the cookie and no login survives a page load.
+
 **What does the free tier allow?** For personal use, the Workers free
 plan's daily request allowance and KV free tier are comfortably above what
 one operator and a few clients generate. One real Free-plan constraint is

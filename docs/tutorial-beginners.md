@@ -128,6 +128,10 @@ Now you have a real static site with one page you can edit with the CMS.
 6. Click **Generate a new client secret**, then copy the secret. This value is **private** — never share it and never commit it to a repository.
 
 > **Why these URLs?** During development, the CMS runs on your computer at `localhost:5173`. The "callback" is the page GitHub redirects your browser to after you approve the login.
+>
+> **Keep using `localhost` exactly.** The CMS session cookie is always `Secure`, and browsers
+> only keep `Secure` cookies over plain http on `localhost` (or `127.0.0.1`). If you open the
+> frontend through another name or IP, the login will not stick.
 
 ---
 
