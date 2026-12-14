@@ -15,6 +15,7 @@ import type {
   Repository,
   RepositoryFile,
 } from '@cms/shared';
+import { suffixedImageName } from '@cms/shared';
 import { VercelClient } from './vercel';
 
 /** Hex SHA-1 digest of the bytes (Vercel's content addressing). */
@@ -184,14 +185,33 @@ export class VercelDirectStore {
     return { deploymentId: deployment.id };
   }
 
-  /** Uploads a binary image and re-deploys (same manifest logic as save). */
+  /**
+   * Uploads a binary image and re-deploys (same manifest logic as save).
+   *
+   * A same-named file already in the deployment is a DIFFERENT image: the
+   * upload takes the next free `base-<n>.<ext>` suffix instead of
+   * replacing it (audit 2026-12-14, D4). There is no content sha to
+   * compare here, so the suffix applies whenever the name is taken.
+   * Returns the path actually written.
+   */
   async uploadImage(
     path: string,
     bytes: Uint8Array,
     message: string,
-  ): Promise<{ deploymentId: string }> {
+  ): Promise<{ deploymentId: string; path: string }> {
+    const files = await this.listFiles();
+    const taken = new Set(files.filter((file) => file.type === 'file').map((file) => file.path));
+    let target = path;
+    if (taken.has(path)) {
+      const dir = path.slice(0, path.lastIndexOf('/') + 1);
+      const name = path.slice(dir.length);
+      let n = 2;
+      while (taken.has(dir + suffixedImageName(name, n))) n += 1;
+      target = dir + suffixedImageName(name, n);
+    }
     const digest = await sha1Hex(bytes);
     await this.client.uploadFile(bytes, digest);
-    return this.saveWithDigest(path, digest, bytes.byteLength, message);
+    const { deploymentId } = await this.saveWithDigest(target, digest, bytes.byteLength, message);
+    return { deploymentId, path: target };
   }
 }

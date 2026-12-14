@@ -174,3 +174,17 @@ export function toPageRelativePath(repoPath: string, pagePath: string): string {
   const ups = '../'.repeat(folderSegments.length - shared);
   return ups + targetSegments.slice(shared).join('/');
 }
+
+/**
+ * Numbers an image filename for a collision-avoiding suffix:
+ * `photo.jpg` with n=2 → `photo-2.jpg`; `a.b.png` with n=2 → `a.b-2.png`.
+ *
+ * The number goes before the LAST extension so `a.b.png` stays a .png
+ * (audit 2026-12-14, D4: an upload must never overwrite a different image,
+ * so a same-named upload lands under the next free number).
+ */
+export function suffixedImageName(name: string, n: number): string {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return `${name}-${n}`;
+  return `${name.slice(0, dot)}-${n}${name.slice(dot)}`;
+}

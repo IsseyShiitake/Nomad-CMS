@@ -14,10 +14,19 @@ import {
   RateLimitError,
   TreeTruncatedError,
   GitHubError,
+  gitBlobSha,
   isValidOwnerRepo,
 } from './client';
 
-export { GitHubClient, MergeConflictError, RateLimitError, TreeTruncatedError, GitHubError, isValidOwnerRepo };
+export {
+  GitHubClient,
+  MergeConflictError,
+  RateLimitError,
+  TreeTruncatedError,
+  GitHubError,
+  gitBlobSha,
+  isValidOwnerRepo,
+};
 export type { ReadFileResult, GitHubPullRequest } from './client';
 
 /** Fallback used when an error is not a recognized GitHub error. */

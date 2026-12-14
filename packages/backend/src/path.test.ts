@@ -15,6 +15,7 @@ import {
   safeAssetPath,
   sanitizeImageFileName,
   safePagePath,
+  suffixedImageName,
   toPageRelativePath,
 } from '@cms/shared';
 
@@ -128,5 +129,20 @@ describe('toPageRelativePath (audit 2026-12-14, T8)', () => {
 
   it('treats a bare filename page as the repository root', () => {
     expect(toPageRelativePath('images/cat.jpg', 'post.html')).toBe('images/cat.jpg');
+  });
+});
+
+describe('suffixedImageName (audit 2026-12-14, D4)', () => {
+  it('numbers the basename before the extension', () => {
+    expect(suffixedImageName('photo.jpg', 2)).toBe('photo-2.jpg');
+    expect(suffixedImageName('photo.jpg', 3)).toBe('photo-3.jpg');
+  });
+
+  it('handles names with several dots', () => {
+    expect(suffixedImageName('a.b.png', 2)).toBe('a.b-2.png');
+  });
+
+  it('handles extensionless names', () => {
+    expect(suffixedImageName('photo', 2)).toBe('photo-2');
   });
 });
