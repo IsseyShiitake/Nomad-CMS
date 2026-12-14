@@ -8,8 +8,14 @@
  */
 import { describe, expect, it } from 'vitest';
 import { ConnectionStore } from './connections';
+import { encryptSecret, importAesKey } from '../auth/crypto';
 
 const KEY = 'oDUtY2LrlmkJi0/WHDoEwY9ZfUOFYaFV9qE3QBFLZ7Q=';
+
+/** Encrypts a token the way the store does, for hand-built legacy records. */
+async function encryptWithKey(key: string, value: string): Promise<string> {
+  return encryptSecret(await importAesKey(key), value);
+}
 
 /** Minimal in-memory KVNamespace mock (put/get/delete). */
 function mockKv() {
@@ -169,9 +175,12 @@ describe('ConnectionStore', () => {
       accountId: 'team_1',
       accountName: 'My Team',
       createdAt: '2026-09-01T00:00:00Z',
-      lastUsedAt: '2026-09-02T00:00:00Z',
+      lastUsedAt: null,
       tokenInvalid: false,
     });
+    // Status fields live on their own key since audit 2026-12-14 — touch()
+    // is the only writer.
+    await connections.touch('octocat', 'vercel', { lastUsedAt: '2026-09-02T00:00:00Z' });
 
     const record = await connections.get('octocat', 'vercel');
     expect(record!.refreshToken).toBe('v-refresh');
@@ -188,5 +197,151 @@ describe('ConnectionStore', () => {
     });
     expect(JSON.stringify(connection)).not.toContain('v-secret');
     expect(JSON.stringify(connection)).not.toContain('v-refresh');
+  });
+});
+
+describe('ConnectionStore status split (audit 2026-12-14)', () => {
+  /** Fixture: a put()-able Cloudflare connection record. */
+  function cfRecord(overrides: Partial<Parameters<ConnectionStore['put']>[0]> = {}) {
+    return {
+      platform: 'cloudflare' as const,
+      owner: 'octocat',
+      token: 'cf-1',
+      accountId: 'acc-1',
+      accountName: 'My Account',
+      createdAt: '2026-09-01T00:00:00Z',
+      lastUsedAt: null,
+      tokenInvalid: false,
+      ...overrides,
+    };
+  }
+
+  it('touch() reads and writes only the status key — never the credential', async () => {
+    const { kv } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put(cfRecord());
+
+    // Instrument the KV mock: every access is a racy interleave point.
+    const accessed: string[] = [];
+    const realGet = kv.get.bind(kv);
+    const realPut = kv.put.bind(kv);
+    (kv as unknown as { get: unknown }).get = async (key: string) => {
+      accessed.push(`get:${key}`);
+      return realGet(key);
+    };
+    (kv as unknown as { put: unknown }).put = async (key: string, value: string) => {
+      accessed.push(`put:${key}`);
+      return realPut(key, value);
+    };
+
+    await connections.touch('octocat', 'cloudflare', {
+      lastUsedAt: '2026-12-14T00:00:00Z',
+      tokenInvalid: true,
+    });
+
+    // The invariant that kills the audit's race: a status write can never
+    // read or write the credential record, so no interleave can revert a
+    // token pair a concurrent refresh just stored.
+    expect(accessed).toEqual(['get:deploy-status:octocat:cloudflare', 'put:deploy-status:octocat:cloudflare']);
+
+    // The merged view still carries the touched status and the token.
+    const record = await connections.get('octocat', 'cloudflare');
+    expect(record!.token).toBe('cf-1');
+    expect(record!.lastUsedAt).toBe('2026-12-14T00:00:00Z');
+    expect(record!.tokenInvalid).toBe(true);
+  });
+
+  it('a status write cannot revert a token refreshed while it is in flight', async () => {
+    const { kv } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put(cfRecord({ token: 'cf-1' }));
+
+    // Model the audit's interleave precisely: while touch() is in flight,
+    // the concurrent refresh (request B) stores the rotated pair. Under the
+    // old design touch() reads the credential key first — the refresh then
+    // lands between that read and touch's whole-record write-back, the
+    // exact lost update. Under the new design the status write never goes
+    // near the credential, so the refresh simply wins.
+    const realGet = kv.get.bind(kv);
+    let armed = true;
+    (kv as unknown as { get: unknown }).get = async (key: string) => {
+      const value = await realGet(key);
+      if (
+        armed &&
+        (key === 'deploy:octocat:cloudflare' || key === 'deploy-status:octocat:cloudflare')
+      ) {
+        armed = false;
+        // The concurrent refresh (request B) stores the rotated pair now.
+        const snapshot = await connections.get('octocat', 'cloudflare');
+        await connections.put({ ...snapshot!, token: 'cf-2' });
+      }
+      return value;
+    };
+
+    await connections.touch('octocat', 'cloudflare', { lastUsedAt: '2026-12-14T00:00:00Z' });
+
+    const after = await connections.get('octocat', 'cloudflare');
+    // The rotated token must survive the status write.
+    expect(after!.token).toBe('cf-2');
+    expect(after!.lastUsedAt).toBe('2026-12-14T00:00:00Z');
+  });
+
+  it('reads legacy inline status values when no status key exists', async () => {
+    const { kv, store } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+    // A pre-audit record: status inline in the credential JSON, no status key.
+    store.set(
+      'deploy:octocat:cloudflare',
+      JSON.stringify({
+        platform: 'cloudflare',
+        owner: 'octocat',
+        token: await encryptWithKey(KEY, 'cf-1'),
+        accountId: 'acc-1',
+        accountName: null,
+        createdAt: '2026-09-01T00:00:00Z',
+        lastUsedAt: '2026-09-02T00:00:00Z',
+        tokenInvalid: true,
+      }),
+    );
+
+    const record = await connections.get('octocat', 'cloudflare');
+    expect(record!.token).toBe('cf-1');
+    expect(record!.lastUsedAt).toBe('2026-09-02T00:00:00Z');
+    expect(record!.tokenInvalid).toBe(true);
+  });
+
+  it('put() writes no status fields and leaves an existing status key untouched', async () => {
+    const { kv, store } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put(cfRecord({ token: 'cf-1' }));
+    await connections.touch('octocat', 'cloudflare', {
+      lastUsedAt: '2026-12-14T00:00:00Z',
+      tokenInvalid: true,
+    });
+
+    // A reconnect/refresh replaces the credential.
+    await connections.put(cfRecord({ token: 'cf-2' }));
+
+    // The credential record carries no status fields at all…
+    const raw = JSON.parse(store.get('deploy:octocat:cloudflare')!) as Record<string, unknown>;
+    expect('lastUsedAt' in raw).toBe(false);
+    expect('tokenInvalid' in raw).toBe(false);
+    // …and the status key it never wrote is untouched.
+    const record = await connections.get('octocat', 'cloudflare');
+    expect(record!.token).toBe('cf-2');
+    expect(record!.lastUsedAt).toBe('2026-12-14T00:00:00Z');
+    expect(record!.tokenInvalid).toBe(true);
+  });
+
+  it('delete() removes the status key with the credential', async () => {
+    const { kv, store } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+    await connections.put(cfRecord());
+    await connections.touch('octocat', 'cloudflare', { tokenInvalid: true });
+
+    expect(await connections.delete('octocat', 'cloudflare')).toBe(true);
+    expect(store.has('deploy:octocat:cloudflare')).toBe(false);
+    // A reconnect must not inherit the deleted connection's status.
+    expect(store.has('deploy-status:octocat:cloudflare')).toBe(false);
   });
 });

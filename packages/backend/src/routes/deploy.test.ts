@@ -593,21 +593,24 @@ describe('deploy routes', () => {
       fetchSpy
         .mockResolvedValueOnce(new Response(projectBody, { status: 200 }))
         .mockResolvedValueOnce(new Response(GITHUB_REPO_BODY, { status: 200 }))
-        .mockResolvedValue(
-          new Response(
-            JSON.stringify({
-              success: true,
-              result: {
-                id: 'dep-1',
-                url: null,
-                created_on: '2026-08-05T00:00:00Z',
-                commit_message: null,
-                latest_stage: { name: 'queued', status: 'active' },
-                environment: 'production',
-              },
-            }),
-            { status: 200 },
-          ),
+        // A fresh Response per call: one shared instance would be consumed
+        // by the first deploy and the second would read a used body.
+        .mockImplementation(
+          async () =>
+            new Response(
+              JSON.stringify({
+                success: true,
+                result: {
+                  id: 'dep-1',
+                  url: null,
+                  created_on: '2026-08-05T00:00:00Z',
+                  commit_message: null,
+                  latest_stage: { name: 'queued', status: 'active' },
+                  environment: 'production',
+                },
+              }),
+              { status: 200 },
+            ),
         );
       return deployRoutes.handle(
         '/links/octocat/site/publish',
@@ -695,7 +698,6 @@ describe('deploy routes', () => {
     it('maps a platform 401 to platform_token_invalid and marks the token invalid once', async () => {
       const publish = await connectAndPublish(CF_TWO_PROJECTS);
       expect(publish.status).toBe(200);
-      const before = kvPuts.filter((key) => key === 'deploy:octocat:cloudflare').length;
 
       fetchSpy.mockReset();
       fetchSpy.mockResolvedValue(new Response('unauthorized', { status: 401 }));
@@ -709,13 +711,22 @@ describe('deploy routes', () => {
       expect(parsed.error.code).toBe('platform_token_invalid');
 
       // Both recorded deployments share the platform's connection: the token
-      // is marked invalid by exactly ONE write despite the two fetches.
-      const connectionPuts = kvPuts.filter((key) => key === 'deploy:octocat:cloudflare');
-      expect(connectionPuts).toHaveLength(before + 1);
-      const lastValue = JSON.parse(
-        kvStore.get('deploy:octocat:cloudflare')!,
-      ) as { tokenInvalid: boolean };
-      expect(lastValue.tokenInvalid).toBe(true);
+      // is marked invalid by exactly ONE marking write despite the two
+      // fetches (audit 2026-12-14 task 13: the marking lands on the status
+      // key; the credential record is never rewritten). The publish itself
+      // also touched the status key once per successful project — those
+      // carry tokenInvalid:false.
+      const statusWrites = kvPuts.filter((key) => key === 'deploy-status:octocat:cloudflare');
+      // 2 publish touches (per successful project) + 1 marking.
+      expect(statusWrites).toHaveLength(3);
+      const status = JSON.parse(kvStore.get('deploy-status:octocat:cloudflare')!) as {
+        tokenInvalid: boolean;
+      };
+      expect(status.tokenInvalid).toBe(true);
+      const credential = JSON.parse(kvStore.get('deploy:octocat:cloudflare')!) as {
+        tokenInvalid?: boolean;
+      };
+      expect(credential.tokenInvalid).toBeUndefined();
     });
 
     it('a client session cannot read another repository\'s run', async () => {
