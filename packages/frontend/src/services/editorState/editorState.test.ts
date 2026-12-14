@@ -882,3 +882,56 @@ describe('InMemoryEditorController text edits do not inject line breaks (audit 2
     );
   });
 });
+
+describe('InMemoryEditorController review_closed mapping (audit 2026-12-14)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('maps a review_closed save rejection to a machine code and leaves the editor dirty', async () => {
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: {
+        uploadImage: async () => ({
+          path: 'images/pic.png',
+          name: 'pic.png',
+          size: 10,
+          mimeType: 'image/png',
+          sha: 'sha',
+          updatedAt: null,
+        }),
+        listImages: async () => [],
+      },
+    });
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'index.html',
+      content: FIXTURE,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    const document = await controller.loadPage('index.html', 'generic');
+    const h1 = document.elements.find((element) => element.tagName === 'h1')!;
+    controller.applyEdit({ elementId: h1.id, type: 'edit-text', value: 'Changed' });
+    expect(controller.isDirty).toBe(true);
+
+    // The admin approved or rejected the pending change while this save was
+    // in flight: the backend answers 409 review_closed.
+    vi.mocked(savePage).mockRejectedValueOnce(
+      new ApiClientError(
+        409,
+        'review_closed',
+        'This change was already reviewed while you were saving. Save again to submit it anew.',
+      ),
+    );
+    await controller.save();
+
+    // The code must surface as a machine code (the UI localizes it), never
+    // as the raw English backend message.
+    expect(controller.saveError).toBe('review_closed');
+    // The save did not land: the editor stays dirty so the next save
+    // submits the change anew as a fresh review.
+    expect(controller.isDirty).toBe(true);
+  });
+});

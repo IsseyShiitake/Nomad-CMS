@@ -53,6 +53,7 @@ const ZOOM_STEP = 0.25;
 export function describeSaveError(code: string | null, m: Messages): string | null {
   if (code == null) return null;
   if (code === 'merge_conflict') return m.editor.modifiedElsewhere;
+  if (code === 'review_closed') return m.editor.reviewClosed;
   if (code === 'rate_limited') return m.editor.saveRateLimited;
   if (code === 'placeholder_image') return m.editor.placeholderImageBlocked;
   if (code === 'placeholder_text') return m.editor.placeholderTextBlocked;

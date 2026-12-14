@@ -117,12 +117,45 @@ export const reviewRoutes = {
         return jsonError('invalid_input', 'Invalid repository reference', 400);
       }
 
+      // Audit 2026-12-14: the number from the queue must belong to a review
+      // PR that is still open, still on a cms/* branch, and still aimed at
+      // the production branch — a closed, retargeted, or foreign PR is
+      // never merged through the review queue.
+      let pr: GitHubPullRequest;
+      let defaultBranch: string;
+      try {
+        pr = await client.getPullRequest(owner, repo, number);
+        defaultBranch = (await client.getRepository(owner, repo)).defaultBranch;
+      } catch (error) {
+        if (error instanceof GitHubError && error.status === 404) {
+          return jsonError('not_found', 'Pull request not found', 404);
+        }
+        return mapGitHubError(error, {
+          code: 'github_error',
+          message: 'Failed to merge the change',
+          status: 502,
+        });
+      }
+      if (pr.state !== 'open' || !pr.head.ref.startsWith('cms/') || pr.base.ref !== defaultBranch) {
+        return jsonError(
+          'invalid_review_target',
+          'This pull request is no longer an open review change against the production branch.',
+          409,
+        );
+      }
+
       try {
         // Routine staleness first: merge the production branch into the review
         // branch so the merge itself succeeds. A no-op update and a real
         // conflict both answer 422 here — the merge below is the verdict.
         await client.updatePullRequestBranch(owner, repo, number).catch(() => {});
         await client.mergePullRequest(owner, repo, number);
+        // The merged review branch is deleted right away (a 404 is
+        // tolerated, as the close route already does): a client save that
+        // commits after the merge must not land on the merged branch.
+        await client.deleteBranch(owner, repo, pr.head.ref).catch((error: unknown) => {
+          if (!(error instanceof GitHubError && error.status === 404)) throw error;
+        });
       } catch (error) {
         // Note: an upstream 409 is shaped as MergeConflictError (not a
         // GitHubError) by the client and therefore lands in mapGitHubError
@@ -158,9 +191,15 @@ export const reviewRoutes = {
         });
         published = outcome.deployments.length > 0;
         failures.push(...outcome.failures);
-      } catch {
+      } catch (error) {
         // The merge already succeeded; a platform outage must not read as a
-        // failed approval. The manual publish button remains available.
+        // failed approval. It is reported as a deploy failure instead (audit
+        // 2026-12-14 — the old code swallowed it) and the manual publish
+        // button remains available.
+        failures.push({
+          platform: 'deploy',
+          error: error instanceof Error ? error.message : 'publish failed',
+        });
       }
 
       const payload: ReviewMergeResult = {
@@ -186,18 +225,24 @@ export const reviewRoutes = {
       }
 
       try {
-        // Learn the PR's head branch first: only cms/* review branches are
-        // ever deleted here, and the reset needs the exact name.
+        // Audit 2026-12-14: the same guard as merge (minus the base check) —
+        // only an open cms/* review PR can be rejected through the queue.
         const pr = await client.getPullRequest(owner, repo, number);
+        if (pr.state !== 'open' || !pr.head.ref.startsWith('cms/')) {
+          return jsonError(
+            'invalid_review_target',
+            'This pull request is no longer an open review change.',
+            409,
+          );
+        }
         await client.closePullRequest(owner, repo, number);
         // Reset the branch so the client's NEXT save starts fresh from the
         // production HEAD — rejected commits never resurface. A missing
-        // branch is fine (nothing to reset).
-        if (pr.head.ref.startsWith('cms/')) {
-          await client.deleteBranch(owner, repo, pr.head.ref).catch((error: unknown) => {
-            if (!(error instanceof GitHubError && error.status === 404)) throw error;
-          });
-        }
+        // branch is fine (nothing to reset); only cms/* review branches
+        // ever reach this delete (the guard above).
+        await client.deleteBranch(owner, repo, pr.head.ref).catch((error: unknown) => {
+          if (!(error instanceof GitHubError && error.status === 404)) throw error;
+        });
       } catch (error) {
         if (error instanceof GitHubError && error.status === 404) {
           return jsonError('not_found', 'Pull request not found', 404);

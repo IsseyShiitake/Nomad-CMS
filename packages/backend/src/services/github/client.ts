@@ -127,6 +127,8 @@ export interface GitHubPullRequest {
   number: number;
   title: string;
   html_url: string;
+  /** 'open' | 'closed' — the review routes validate a PR is still open. */
+  state: string;
   head: { ref: string };
   base: { ref: string };
   updated_at: string | null;

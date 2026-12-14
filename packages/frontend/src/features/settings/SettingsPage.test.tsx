@@ -13,6 +13,7 @@ import {
   listRepositories,
   listReviewPullRequests,
   mergeReviewPullRequest,
+  resetClientPassword,
 } from '@/api';
 import { I18nProvider } from '@/i18n';
 import { SettingsPage } from './SettingsPage';
@@ -26,6 +27,7 @@ vi.mock('@/api', async (importOriginal) => {
     listRepositories: vi.fn(),
     listReviewPullRequests: vi.fn(),
     mergeReviewPullRequest: vi.fn(),
+    resetClientPassword: vi.fn(),
   };
 });
 
@@ -99,6 +101,7 @@ afterEach(() => {
   vi.mocked(listRepositories).mockReset();
   vi.mocked(listReviewPullRequests).mockReset();
   vi.mocked(mergeReviewPullRequest).mockReset();
+  vi.mocked(resetClientPassword).mockReset();
 });
 
 function happyMocks() {
@@ -150,5 +153,82 @@ describe('SettingsPage review queue failure (audit 2026-11-15)', () => {
       expect(screen.getByText('No changes waiting for review.')).not.toBeNull();
     });
     expect(screen.queryByText(/Could not load the review queue/)).toBeNull();
+  });
+});
+
+describe('SettingsPage approve/reset in-flight guards (audit 2026-12-14)', () => {
+  it('keeps the publish-failure warning visible after the approve reload', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([PR]);
+    vi.mocked(mergeReviewPullRequest).mockResolvedValue({
+      success: true,
+      published: false,
+      failures: [{ platform: 'deploy', error: 'platform unreachable' }],
+      error: null,
+    });
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve & publish' }));
+
+    // The reload after the merge must not erase the warning (load() starts
+    // by clearing the banner).
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Approved, but publishing to a hosting platform failed/),
+      ).not.toBeNull();
+    });
+  });
+
+  it('sends only one merge while an approve is already in flight', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([PR]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(mergeReviewPullRequest).mockImplementation(async () => {
+      await gate;
+      return { success: true, published: true, failures: [], error: null };
+    });
+
+    renderPage();
+    const approve = await screen.findByRole('button', { name: 'Approve & publish' });
+    fireEvent.click(approve);
+    // A second click while the first request is still in flight.
+    fireEvent.click(approve);
+
+    expect(vi.mocked(mergeReviewPullRequest)).toHaveBeenCalledTimes(1);
+    release();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Approve & publish' })).not.toBeNull();
+    });
+    expect(vi.mocked(mergeReviewPullRequest)).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends only one password reset while it is in flight', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(resetClientPassword).mockImplementation(async () => {
+      await gate;
+      return { password: 'new-secret-123' };
+    });
+
+    renderPage();
+    const reset = await screen.findByRole('button', { name: 'Reset password' });
+    fireEvent.click(reset);
+    // A second click while the first request is still in flight.
+    fireEvent.click(reset);
+
+    expect(vi.mocked(resetClientPassword)).toHaveBeenCalledTimes(1);
+    release();
+    // The one-time credentials dialog for the single reset.
+    await waitFor(() => {
+      expect(screen.getByText('new-secret-123')).not.toBeNull();
+    });
+    expect(vi.mocked(resetClientPassword)).toHaveBeenCalledTimes(1);
   });
 });

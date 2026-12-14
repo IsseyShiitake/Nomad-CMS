@@ -114,6 +114,7 @@ export interface Messages {
     unsaved: string;
     unsavedPrompt: string;
     modifiedElsewhere: string;
+    reviewClosed: string;
     saveFailed: string;
     saveRateLimited: string;
     saveRejected: string;
@@ -412,6 +413,8 @@ export const en: Messages = {
     unsavedPrompt: 'You have unsaved changes. Leave anyway?',
     modifiedElsewhere:
       'This page was modified elsewhere. Reload the page to get the latest version, then re-apply your changes.',
+    reviewClosed:
+      'This change was already reviewed while you were saving. Save again to submit it anew.',
     saveFailed: 'Failed to save the page.',
     saveRateLimited: 'Too many requests — wait a moment and try again.',
     saveRejected: 'The server rejected the change. Check the content and try again.',
@@ -771,6 +774,8 @@ export const fr: Messages = {
     unsavedPrompt: 'Des modifications non enregistrées seront perdues. Quitter quand même ?',
     modifiedElsewhere:
       'Cette page a été modifiée ailleurs. Rechargez la page pour obtenir la dernière version, puis réappliquez vos modifications.',
+    reviewClosed:
+      'Cette modification a déjà été examinée pendant votre enregistrement. Enregistrez à nouveau pour la soumettre une nouvelle fois.',
     saveFailed: "Échec de l'enregistrement de la page.",
     saveRateLimited: 'Trop de requêtes — patientez un instant puis réessayez.',
     saveRejected: 'Le serveur a refusé la modification. Vérifiez le contenu puis réessayez.',

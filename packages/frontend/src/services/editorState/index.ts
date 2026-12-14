@@ -35,6 +35,10 @@ const MAPPED_SAVE_CODES = new Set([
   'placeholder_image',
   'placeholder_text',
   'image_src_missing',
+  // Backend-only (audit 2026-12-14): the pending review was merged or
+  // rejected while this save was in flight — the editor stays dirty and
+  // the next save submits the change anew.
+  'review_closed',
 ]);
 
 /**
