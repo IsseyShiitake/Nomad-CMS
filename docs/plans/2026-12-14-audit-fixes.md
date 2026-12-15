@@ -540,6 +540,23 @@ reject the same input (they validate).
    `POST /:id/revoke`, `POST /:id/reset-password` and `DELETE /:id`; removed when an access
    is created. Never written by login, lockout counters, token refresh, or the
    language/approval toggles.
+
+   > **Revision 2026-12-15 (post-G2 review, commit a2bd8a5 — supersedes the
+   > single-key layout above; the superseded text stays verbatim for the
+   > record).** The guard record is TWO keys, one per field:
+   > `client-guard:<clientId>` = `{ revoked?: true }` and
+   > `client-sessions:<clientId>` = `{ sessionsValidFrom?: <ISO time> }`.
+   > One shared key had a race of its own: a revoke and a reset in flight
+   > together could each write a whole-key put that drops the other's
+   > field. Under the two-key layout each field has exactly one writer
+   > (revoke/delete for `revoked`, reset-password for `sessionsValidFrom`),
+   > `setGuard` reads nothing, `update()` no-ops under the revoked marker,
+   > `getWithGuard()` batches the three reads, `create()` clears BOTH
+   > keys, and `delete()` writes the guard before removing the record.
+   > Items 2–7 are unchanged in behavior — "the guard" below means the
+   > two keys read together — and item 7's accepted ~60 s KV-visibility
+   > residual stands exactly as written (the fix kills permanent
+   > resurrection by a stale write-back, not transient staleness).
 2. `ClientStore.get()` merges the guard (`revoked` is true when either says so); `list()`
    likewise. `ClientStore.update()` writes nothing and returns null when the guard says
    revoked.
