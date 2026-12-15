@@ -686,6 +686,64 @@ describe('review merge/close validation (audit 2026-12-14)', () => {
     expect(github.branches.has('cms/acme-corp')).toBe(false);
   });
 
+  // Refuses every branch delete with a non-404 error (branch protection):
+  // the delete is best-effort on both routes — a merged or rejected change
+  // must not read as a failed approval.
+  function protectBranchDeletes(): void {
+    const inner = fetchMock;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'DELETE' && url.includes('/repos/octocat/site/git/refs/heads/')) {
+          return new Response(JSON.stringify({ message: 'branch is protected' }), { status: 403 });
+        }
+        return inner(input, init);
+      }),
+    );
+  }
+
+  it('merge still succeeds and publishes when the branch delete fails (best-effort)', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+    github.branches.set('cms/acme-corp', 'head-sha');
+    protectBranchDeletes();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const response = await mergeRequest();
+    expect(response.status).toBe(200);
+    const payload = await data<{ success: boolean; published: boolean; failures: unknown[] }>(
+      response,
+    );
+    expect(payload.success).toBe(true);
+    expect(github.mergedPulls).toContain(7);
+    // The delete failure is logged for the operator, not surfaced to the
+    // admin as a failed merge — and the publish still ran.
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('close still succeeds when the branch delete fails (best-effort)', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+    github.branches.set('cms/acme-corp', 'head-sha');
+    protectBranchDeletes();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const closed = await reviewRoutes.handle(
+      '/octocat/site/7/close',
+      new Request('http://localhost/api/review/octocat/site/7/close', {
+        method: 'POST',
+        headers: { Cookie: `__Host-cms_session=${adminSession}`, 'X-CSRF-Token': 'test' },
+      }),
+      ctx,
+    );
+    expect(closed.status).toBe(200);
+    expect(await data<{ success: boolean }>(closed)).toEqual({ success: true });
+    expect(github.closedPulls).toContain(7);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('reports a thrown publish as a deploy failure while the merge stays a success', async () => {
     github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
     github.branches.set('cms/acme-corp', 'head-sha');
