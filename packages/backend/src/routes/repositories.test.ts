@@ -1207,6 +1207,33 @@ describe('image upload never overwrites a different image (audit 2026-12-14, D4)
     expect(payload.image.path).toBe('images/photo-3.jpg');
   });
 
+  it('a 422 retry skips suffixes already present in the tree snapshot', async () => {
+    const { kv } = mockKv();
+    const ctx: RouteContext = { env: makeEnv(kv) };
+    const session = await adminSession(kv);
+    // The tree read: photo-2 and photo-3 exist, the requested photo.jpg
+    // does not (it appears mid-flight — the 422). A create-PUT without a
+    // sha to any path that already exists is a 422, exactly like GitHub.
+    const { spy } = githubStub(
+      [blob('images/photo-2.jpg', SHA_TEN_A), blob('images/photo-3.jpg', SHA_TEN_A)],
+      (path, body) => {
+        const exists = new Set(['images/photo.jpg', 'images/photo-2.jpg', 'images/photo-3.jpg']);
+        if (body.sha == null && exists.has(path)) {
+          return new Response('{"message":"sha was not provided"}', { status: 422 });
+        }
+        return putOk(path, 'photo.jpg');
+      },
+    );
+    vi.stubGlobal('fetch', spy);
+
+    const response = await upload(session, OTHER_BYTES, ctx);
+    expect(response.status).toBe(201);
+    const payload = await data<{ image: { path: string } }>(response);
+    // The retry must not waste its three attempts on photo-2/photo-3 —
+    // the tree snapshot already said they are taken.
+    expect(payload.image.path).toBe('images/photo-4.jpg');
+  });
+
   // The same three core cases against the REVIEW branch's tree.
   it('suffixes and omits sha on the review branch tree', async () => {
     const { kv } = mockKv();
