@@ -291,7 +291,9 @@ interface SessionIdentity {
  *    for exactly those sessions);
  *  - the record must exist and not be revoked — by the record OR the guard;
  *  - the session must not predate `guard.sessionsValidFrom` (a password
- *    reset invalidates every earlier session).
+ *    reset invalidates every earlier session) — and when that cut-off is
+ *    set, a session whose `createdAt` is missing or unparseable cannot
+ *    prove it came later and fails closed.
  *
  * Returns the live (guard-merged) record when valid, null when not.
  */
@@ -309,7 +311,11 @@ export async function resolveLiveClientRecord(
   if (guard?.sessionsValidFrom) {
     const validFrom = Date.parse(guard.sessionsValidFrom);
     const createdAt = Date.parse(session.createdAt ?? '');
-    if (Number.isFinite(validFrom) && Number.isFinite(createdAt) && createdAt < validFrom) {
+    // A password reset happened, so the session must PROVE it was created
+    // afterwards: a missing or unparseable createdAt fails closed (consensus
+    // 2026-12-15), exactly like one that verifiably predates the cut-off.
+    if (!Number.isFinite(createdAt)) return null;
+    if (Number.isFinite(validFrom) && createdAt < validFrom) {
       return null;
     }
   }
