@@ -150,11 +150,21 @@ export const reviewRoutes = {
         // conflict both answer 422 here — the merge below is the verdict.
         await client.updatePullRequestBranch(owner, repo, number).catch(() => {});
         await client.mergePullRequest(owner, repo, number);
-        // The merged review branch is deleted right away (a 404 is
-        // tolerated, as the close route already does): a client save that
-        // commits after the merge must not land on the merged branch.
+        // The merged review branch is deleted BEST-EFFORT (consensus
+        // 2026-12-15, superseding Task 11's propagate-then-502 ruling):
+        // the merge already succeeded, so every delete failure — a
+        // missing branch (404), branch protection, an upstream blip — is
+        // logged and the approval continues to the publish; the admin must
+        // not see a failed merge over a change that merged. A branch that
+        // survives the delete is fail-closed: the next client save runs
+        // through prepareReviewBranch, which resets the branch from
+        // production HEAD once no open PR remains, so nothing of the
+        // merged review resurfaces.
         await client.deleteBranch(owner, repo, pr.head.ref).catch((error: unknown) => {
-          if (!(error instanceof GitHubError && error.status === 404)) throw error;
+          console.warn(
+            `review branch delete failed after merge (${owner}/${repo} ${pr.head.ref}): ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
         });
       } catch (error) {
         // Note: an upstream 409 is shaped as MergeConflictError (not a
@@ -237,11 +247,17 @@ export const reviewRoutes = {
         }
         await client.closePullRequest(owner, repo, number);
         // Reset the branch so the client's NEXT save starts fresh from the
-        // production HEAD — rejected commits never resurface. A missing
-        // branch is fine (nothing to reset); only cms/* review branches
-        // ever reach this delete (the guard above).
+        // production HEAD — rejected commits never resurface. The delete
+        // is BEST-EFFORT (consensus 2026-12-15): the rejection already
+        // succeeded, so every delete failure is logged instead of failing
+        // a change that was in fact closed. Only cms/* review branches
+        // ever reach this delete (the guard above), and a surviving
+        // branch is reset by prepareReviewBranch at the next save.
         await client.deleteBranch(owner, repo, pr.head.ref).catch((error: unknown) => {
-          if (!(error instanceof GitHubError && error.status === 404)) throw error;
+          console.warn(
+            `review branch delete failed after close (${owner}/${repo} ${pr.head.ref}): ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
         });
       } catch (error) {
         if (error instanceof GitHubError && error.status === 404) {
