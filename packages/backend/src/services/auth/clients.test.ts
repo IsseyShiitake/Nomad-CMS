@@ -88,7 +88,7 @@ describe('ClientStore guard record (audit 2026-12-14, D3)', () => {
   });
 
   it('create clears a guard left behind by a deleted access', async () => {
-    await store.setGuard('acme-corp', { revoked: true });
+    await store.setGuard('acme-corp', { revoked: true, sessionsValidFrom: '2026-12-14T02:00:00Z' });
     const salt = generateSalt();
     await store.create({
       clientId: 'acme-corp',
@@ -105,17 +105,55 @@ describe('ClientStore guard record (audit 2026-12-14, D3)', () => {
       lockedUntil: null,
     });
     expect(raw.has('client-guard:acme-corp')).toBe(false);
+    expect(raw.has('client-sessions:acme-corp')).toBe(false);
+    expect(await store.getGuard('acme-corp')).toBeNull();
     expect((await store.get('acme-corp'))!.revoked).toBe(false);
   });
 
-  it('setGuard merges patches so a reset keeps an existing revoke', async () => {
+  it('a reset keeps an existing revoke (one key per field)', async () => {
     await store.setGuard('acme-corp', { revoked: true });
     await store.setGuard('acme-corp', { sessionsValidFrom: '2026-12-14T02:00:00Z' });
-    const guard = JSON.parse(raw.get('client-guard:acme-corp')!) as {
-      revoked?: boolean;
-      sessionsValidFrom?: string;
-    };
-    expect(guard.revoked).toBe(true);
-    expect(guard.sessionsValidFrom).toBe('2026-12-14T02:00:00Z');
+
+    expect(await store.getGuard('acme-corp')).toEqual({
+      revoked: true,
+      sessionsValidFrom: '2026-12-14T02:00:00Z',
+    });
+    // The reset writes only its own key — never the revoke marker.
+    expect(raw.has('client-guard:acme-corp')).toBe(true);
+    expect(raw.has('client-sessions:acme-corp')).toBe(true);
+  });
+
+  it('getWithGuard returns the merged record and both guard fields', async () => {
+    await store.setGuard('acme-corp', { revoked: true, sessionsValidFrom: '2026-12-14T02:00:00Z' });
+
+    const { record, guard } = await store.getWithGuard('acme-corp');
+
+    expect(record!.revoked).toBe(true);
+    expect(guard).toEqual({ revoked: true, sessionsValidFrom: '2026-12-14T02:00:00Z' });
+  });
+
+  it('a revoke that lands while a reset is in flight survives the reset', async () => {
+    // The reset's own guard write must never carry a stale copy of the guard:
+    // a revoke that lands between the reset's read and its write has to
+    // survive. A read-modify-write of one shared key cannot promise that.
+    const concurrent = new ClientStore(kv, KEY);
+    let revokeLanded = false;
+    const originalPut = kv.put.bind(kv) as (key: string, value: string) => Promise<void>;
+    Object.assign(kv, {
+      put: async (key: string, value: string): Promise<void> => {
+        if (!revokeLanded && value.includes('sessionsValidFrom')) {
+          revokeLanded = true;
+          await concurrent.setGuard('acme-corp', { revoked: true });
+        }
+        await originalPut(key, value);
+      },
+    });
+
+    await store.setGuard('acme-corp', { sessionsValidFrom: '2026-12-14T02:00:00Z' });
+
+    expect(revokeLanded).toBe(true);
+    // The access stays revoked, and the reset's cut-off is still recorded.
+    expect((await store.get('acme-corp'))!.revoked).toBe(true);
+    expect((await store.getGuard('acme-corp'))!.sessionsValidFrom).toBe('2026-12-14T02:00:00Z');
   });
 });

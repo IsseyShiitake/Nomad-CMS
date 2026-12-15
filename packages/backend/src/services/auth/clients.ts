@@ -14,18 +14,32 @@ import { decryptSecret, encryptSecret, importAesKey } from './crypto';
 /** KV key prefix for client records. */
 const CLIENT_PREFIX = 'client:';
 
-/** KV key prefix for per-access guard records (audit 2026-12-14, D3). */
+/** KV key prefix for the revoke marker (audit 2026-12-14, D3). */
 const GUARD_PREFIX = 'client-guard:';
 
 /**
- * The per-access guard record (audit 2026-12-14, D3): the durable half of a
- * revoke, a delete or a password reset. The client record is written by
+ * KV key prefix for the password-reset cut-off (audit 2026-12-14, D3).
+ * Deliberately NOT under `session:` — that prefix belongs to session records.
+ */
+const SESSIONS_PREFIX = 'client-sessions:';
+
+/**
+ * The per-access guard (audit 2026-12-14, D3): the durable half of a revoke,
+ * a delete or a password reset. The client record is written by
  * read-modify-write from many places (login counters, token refresh,
  * language/approval toggles), so a flag that lives ONLY in the record is
  * lost the moment a concurrent writer merges an older copy back — a login
- * in flight resurrects a revoked access. The guard key is written ONLY by
- * the revoke / reset-password / delete actions and cleared only by create,
- * so no login-path write can undo it.
+ * in flight resurrects a revoked access. The guard is written ONLY by the
+ * revoke / reset-password / delete actions and cleared only by create, so
+ * no login-path write can undo it.
+ *
+ * ONE KEY PER FIELD, ONE WRITER PER KEY: `revoked` lives under
+ * `client-guard:`, `sessionsValidFrom` under `client-sessions:`. A single
+ * shared key cannot be updated without a read-modify-write, and KV offers no
+ * atomic merge — a reset that read the guard before a concurrent revoke
+ * would write its stale copy back and un-revoke the access. With one key per
+ * field every write is a whole-key put by that field's only writer, so no
+ * write can drop the other field.
  */
 export interface ClientGuard {
   /** The access is revoked; wins over any record flag. */
@@ -95,7 +109,10 @@ export class ClientStore {
    * under the same id (a re-created id starts unguarded). */
   async create(record: ClientRecord): Promise<void> {
     await this.kv.put(`${CLIENT_PREFIX}${record.clientId}`, JSON.stringify(record));
-    await this.kv.delete(`${GUARD_PREFIX}${record.clientId}`);
+    await Promise.all([
+      this.kv.delete(`${GUARD_PREFIX}${record.clientId}`),
+      this.kv.delete(`${SESSIONS_PREFIX}${record.clientId}`),
+    ]);
   }
 
   /** Reads the raw record (no guard merge). */
@@ -109,35 +126,89 @@ export class ClientStore {
     }
   }
 
-  /** Reads the per-access guard, or null when none exists. */
-  async getGuard(clientId: string): Promise<ClientGuard | null> {
+  /** Reads the revoke marker. A corrupt marker reads as "not revoked". */
+  private async getRevoked(clientId: string): Promise<boolean> {
     const value = await this.kv.get(`${GUARD_PREFIX}${clientId}`);
-    if (!value) return null;
+    if (!value) return false;
     try {
-      return JSON.parse(value) as ClientGuard;
+      return (JSON.parse(value) as ClientGuard).revoked === true;
     } catch {
-      return null;
+      return false;
     }
   }
 
-  /** Merges a patch into the guard (a reset keeps an existing revoke). */
+  /** Reads the password-reset cut-off, or undefined when none exists. */
+  private async getSessionsValidFrom(clientId: string): Promise<string | undefined> {
+    const value = await this.kv.get(`${SESSIONS_PREFIX}${clientId}`);
+    if (!value) return undefined;
+    try {
+      return (JSON.parse(value) as ClientGuard).sessionsValidFrom;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Reads both guard fields (one read each, in parallel), or null when
+   * neither exists. */
+  async getGuard(clientId: string): Promise<ClientGuard | null> {
+    const [revoked, sessionsValidFrom] = await Promise.all([
+      this.getRevoked(clientId),
+      this.getSessionsValidFrom(clientId),
+    ]);
+    const guard: ClientGuard = {
+      ...(revoked ? { revoked: true as const } : {}),
+      ...(sessionsValidFrom !== undefined ? { sessionsValidFrom } : {}),
+    };
+    return Object.keys(guard).length > 0 ? guard : null;
+  }
+
+  /**
+   * Writes the guard fields present in `patch`, each to its own key, and
+   * reads NOTHING: every field has exactly one writer (revoke / delete for
+   * `revoked`, reset-password for `sessionsValidFrom`), so a whole-key put
+   * can never drop the other field. A reset therefore keeps an existing
+   * revoke even when that revoke lands while the reset is in flight.
+   */
   async setGuard(clientId: string, patch: ClientGuard): Promise<void> {
-    const existing = await this.getGuard(clientId);
-    await this.kv.put(
-      `${GUARD_PREFIX}${clientId}`,
-      JSON.stringify({ ...existing, ...patch } satisfies ClientGuard),
-    );
+    const writes: Array<Promise<unknown>> = [];
+    if (patch.revoked !== undefined) {
+      writes.push(
+        this.kv.put(
+          `${GUARD_PREFIX}${clientId}`,
+          JSON.stringify({ revoked: patch.revoked } satisfies ClientGuard),
+        ),
+      );
+    }
+    if (patch.sessionsValidFrom !== undefined) {
+      writes.push(
+        this.kv.put(
+          `${SESSIONS_PREFIX}${clientId}`,
+          JSON.stringify({ sessionsValidFrom: patch.sessionsValidFrom } satisfies ClientGuard),
+        ),
+      );
+    }
+    await Promise.all(writes);
   }
 
-  /** Fetches a client record merged with its guard (revoked is true when
-   * either says so), or null if missing/corrupt. */
+  /** Fetches a client record merged with the revoke marker (revoked is true
+   * when either says so), or null if missing/corrupt. Two reads. */
   async get(clientId: string): Promise<ClientRecord | null> {
-    const [record, guard] = await Promise.all([this.getRecord(clientId), this.getGuard(clientId)]);
+    const [record, revoked] = await Promise.all([
+      this.getRecord(clientId),
+      this.getRevoked(clientId),
+    ]);
     if (!record) return null;
-    if (guard?.revoked) {
-      return { ...record, revoked: true };
-    }
-    return record;
+    return revoked ? { ...record, revoked: true } : record;
+  }
+
+  /** Fetches the record AND both guard fields in one parallel batch — what
+   * the session-validity check needs (three reads, no key read twice). */
+  async getWithGuard(
+    clientId: string,
+  ): Promise<{ record: ClientRecord | null; guard: ClientGuard | null }> {
+    const [record, guard] = await Promise.all([this.getRecord(clientId), this.getGuard(clientId)]);
+    if (!record) return { record: null, guard };
+    return { record: guard?.revoked ? { ...record, revoked: true } : record, guard };
   }
 
   /** Lists all client records, newest first. */
@@ -165,12 +236,11 @@ export class ClientStore {
    * WHY REVOCATION CANNOT LIVE ONLY IN THE RECORD (audit 2026-12-14, D3):
    * this write is last-write-wins over the whole record — a login in flight
    * that read a pre-revoke copy merges its stale `revoked: false` back and
-   * un-revokes the access. When the guard says revoked, this method writes
+   * un-revokes the access. When the revoke marker exists, this method writes
    * NOTHING and returns null: nothing on the login path can undo the guard.
    */
   async update(clientId: string, patch: Partial<ClientRecord>): Promise<ClientRecord | null> {
-    const guard = await this.getGuard(clientId);
-    if (guard?.revoked) return null;
+    if (await this.getRevoked(clientId)) return null;
     const record = await this.getRecord(clientId);
     if (!record) return null;
     const updated: ClientRecord = { ...record, ...patch };
@@ -232,10 +302,9 @@ export async function resolveLiveClientRecord(
 ): Promise<ClientRecord | null> {
   if (!session.clientId) return null;
   const store = new ClientStore(kv, encryptionKey);
-  const [record, guard] = await Promise.all([
-    store.get(session.clientId),
-    store.getGuard(session.clientId),
-  ]);
+  // One batch: the record and both guard fields. (Reading the guard twice —
+  // once inside get() and once here — spent a third read on the same key.)
+  const { record, guard } = await store.getWithGuard(session.clientId);
   if (!record || record.revoked) return null;
   if (guard?.sessionsValidFrom) {
     const validFrom = Date.parse(guard.sessionsValidFrom);
