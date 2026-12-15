@@ -7,7 +7,7 @@
  * write of the record cannot undo it.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
-import { ClientStore } from './clients';
+import { ClientStore, resolveLiveClientRecord } from './clients';
 import { hashPassword, generateSalt } from './password';
 
 const KEY = 'oDUtY2LrlmkJi0/WHDoEwY9ZfUOFYaFV9qE3QBFLZ7Q=';
@@ -155,5 +155,61 @@ describe('ClientStore guard record (audit 2026-12-14, D3)', () => {
     // The access stays revoked, and the reset's cut-off is still recorded.
     expect((await store.get('acme-corp'))!.revoked).toBe(true);
     expect((await store.getGuard('acme-corp'))!.sessionsValidFrom).toBe('2026-12-14T02:00:00Z');
+  });
+});
+
+describe('resolveLiveClientRecord session cut-off (audit 2026-12-14, D3)', () => {
+  let kv: KVNamespace;
+  let store: ClientStore;
+
+  beforeEach(async () => {
+    ({ kv } = mockKv());
+    store = new ClientStore(kv, KEY);
+    const salt = generateSalt();
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: await hashPassword('pw', salt),
+      salt,
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+  });
+
+  it('fails closed when sessionsValidFrom is set and createdAt is missing', async () => {
+    await store.setGuard('acme-corp', { sessionsValidFrom: '2026-12-15T00:00:00Z' });
+
+    // A session that cannot prove it was created after the reset is
+    // treated as predating it — signed out, not waved through.
+    expect(await resolveLiveClientRecord(kv, KEY, { clientId: 'acme-corp' })).toBeNull();
+  });
+
+  it('fails closed when sessionsValidFrom is set and createdAt is unparseable', async () => {
+    await store.setGuard('acme-corp', { sessionsValidFrom: '2026-12-15T00:00:00Z' });
+
+    expect(
+      await resolveLiveClientRecord(kv, KEY, { clientId: 'acme-corp', createdAt: 'not-a-date' }),
+    ).toBeNull();
+  });
+
+  it('keeps a session created after the cut-off', async () => {
+    // Green pin of the preserved behavior: the cut-off rejects only
+    // sessions that predate it (or cannot prove otherwise).
+    await store.setGuard('acme-corp', { sessionsValidFrom: '2026-12-15T00:00:00Z' });
+    expect(
+      await resolveLiveClientRecord(kv, KEY, { clientId: 'acme-corp', createdAt: '2026-12-16T00:00:00Z' }),
+    ).not.toBeNull();
+  });
+
+  it('keeps a session without createdAt when no reset ever happened', async () => {
+    // Green pin: with no cut-off recorded there is nothing to prove — a
+    // session without createdAt stays valid.
+    expect(await resolveLiveClientRecord(kv, KEY, { clientId: 'acme-corp' })).not.toBeNull();
   });
 });
