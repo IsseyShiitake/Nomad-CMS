@@ -331,7 +331,12 @@ async function uploadImageToRef(
       return { image, committed: true };
     } catch (error) {
       if (error instanceof GitHubError && error.status === 422 && attempt < 2) {
-        suffix = (suffix ?? 1) + 1;
+        // Advance to the next suffix the tree snapshot does NOT list as
+        // taken: a taken suffix is a guaranteed second 422 and wastes one
+        // of the three attempts (consensus 2026-12-15).
+        let next = (suffix ?? 1) + 1;
+        while (taken.has(`images/${suffixedImageName(fileName, next)}`)) next += 1;
+        suffix = next;
         continue;
       }
       throw error;
