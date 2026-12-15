@@ -216,7 +216,7 @@ describe('ConnectionStore status split (audit 2026-12-14)', () => {
     };
   }
 
-  it('touch() reads and writes only the status key — never the credential', async () => {
+  it('touch() reads the credential for existence only and writes only the status key', async () => {
     const { kv } = mockKv();
     const connections = new ConnectionStore(kv, KEY);
     await connections.put(cfRecord());
@@ -239,10 +239,16 @@ describe('ConnectionStore status split (audit 2026-12-14)', () => {
       tokenInvalid: true,
     });
 
-    // The invariant that kills the audit's race: a status write can never
-    // read or write the credential record, so no interleave can revert a
-    // token pair a concurrent refresh just stored.
-    expect(accessed).toEqual(['get:deploy-status:octocat:cloudflare', 'put:deploy-status:octocat:cloudflare']);
+    // The invariants that kill the audit's two races: the credential key
+    // is only ever READ (existence check, consensus 2026-12-15 — no
+    // orphan status can outlive a deleted credential), and the one write
+    // goes to the status key only, so no interleave can revert a token
+    // pair a concurrent refresh just stored.
+    expect(accessed).toEqual([
+      'get:deploy:octocat:cloudflare',
+      'get:deploy-status:octocat:cloudflare',
+      'put:deploy-status:octocat:cloudflare',
+    ]);
 
     // The merged view still carries the touched status and the token.
     const record = await connections.get('octocat', 'cloudflare');
@@ -343,5 +349,27 @@ describe('ConnectionStore status split (audit 2026-12-14)', () => {
     expect(store.has('deploy:octocat:cloudflare')).toBe(false);
     // A reconnect must not inherit the deleted connection's status.
     expect(store.has('deploy-status:octocat:cloudflare')).toBe(false);
+  });
+
+  it('touch() skips the status write when the credential is gone (no orphan status)', async () => {
+    const { kv, store } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+
+    // A caller read the connection, then a concurrent delete() removed it
+    // before touch() ran: the status write must not leave an orphan key.
+    await connections.touch('octocat', 'cloudflare', {
+      lastUsedAt: '2026-12-14T00:00:00Z',
+      tokenInvalid: true,
+    });
+
+    expect(store.has('deploy-status:octocat:cloudflare')).toBe(false);
+
+    // A reconnect therefore starts clean: put() never writes the status
+    // key, and get() merges the (now absent) status over the record.
+    await connections.put(cfRecord({ token: 'cf-2' }));
+    const record = await connections.get('octocat', 'cloudflare');
+    expect(record!.token).toBe('cf-2');
+    expect(record!.lastUsedAt).toBeNull();
+    expect(record!.tokenInvalid).toBe(false);
   });
 });

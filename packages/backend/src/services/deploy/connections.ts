@@ -155,16 +155,22 @@ export class ConnectionStore {
   }
 
   /**
-   * Marks the last-use timestamp and token-validity flag. Writes ONLY the
-   * status key and never reads or writes a token (audit 2026-12-14): the
-   * old whole-record write-back could revert a token pair a concurrent
-   * refresh had just stored.
+   * Marks the last-use timestamp and token-validity flag. Reads the
+   * credential key FIRST for existence (never decrypts or writes it) and
+   * skips the status write when it is gone (consensus 2026-12-15): an
+   * orphan status key would outlive the credential, and a later reconnect
+   * (put() never writes the status key) would inherit its tokenInvalid /
+   * lastUsedAt through get()'s merge. When the credential exists, the
+   * write goes ONLY to the status key (audit 2026-12-14): the old
+   * whole-record write-back could revert a token pair a concurrent refresh
+   * had just stored.
    */
   async touch(
     owner: string,
     platform: DeployPlatform,
     patch: { lastUsedAt?: string; tokenInvalid?: boolean },
   ): Promise<void> {
+    if (!(await this.kv.get(this.key(owner, platform)))) return;
     const key = this.statusKey(owner, platform);
     let status: ConnectionStatus = {};
     const raw = await this.kv.get(key);
