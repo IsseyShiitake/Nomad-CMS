@@ -170,6 +170,60 @@ async function prepareReviewBranch(
 }
 
 /**
+ * Missing-image guard for review-mode page saves (audit 2026-12-17, item 8).
+ *
+ * A rejected review deletes the branch and the next save rebuilds it from
+ * production, so an image uploaded to the deleted branch exists nowhere —
+ * yet the page can still be committed pointing at it. When the editor
+ * declares the paths it uploaded this session (`uploadedPaths`), every entry
+ * must be a blob on the (possibly rebuilt) branch BEFORE the page commits.
+ *
+ * Returns an error Response when the check fails, null when the save may
+ * proceed. Absent/empty/non-array input means no check (the guard is
+ * opt-in — it protects honest editors from the rejection race, it is not a
+ * security boundary). Non-review saves never reach this helper.
+ */
+async function checkUploadedPathsOnBranch(
+  client: GitHubClient,
+  owner: string,
+  repo: string,
+  branch: string,
+  uploadedPaths: unknown,
+): Promise<Response | null> {
+  if (!Array.isArray(uploadedPaths) || uploadedPaths.length === 0) return null;
+  const paths: string[] = [];
+  for (const entry of uploadedPaths) {
+    const safe = typeof entry === 'string' ? safeAssetPath(entry) : null;
+    // The base name must clear the same bar the upload route applies to
+    // every image it commits.
+    if (!safe || !sanitizeImageFileName(basename(safe))) {
+      return jsonError('invalid_path', 'Invalid uploaded image path', 400);
+    }
+    paths.push(safe);
+  }
+  // One tree read, with the upload path's error narrowing: a truncated tree
+  // propagates (repo-size error), a 404 tree (fresh branch) counts as empty.
+  let tree: Awaited<ReturnType<GitHubClient['listTree']>> = [];
+  try {
+    tree = await client.listTree(owner, repo, branch);
+  } catch (error) {
+    if (error instanceof TreeTruncatedError) throw error;
+    if (!(error instanceof GitHubError && error.status === 404)) throw error;
+  }
+  const blobs = new Set(
+    tree.filter((item) => item.type === 'blob').map((item) => item.path),
+  );
+  if (paths.some((path) => !blobs.has(path))) {
+    return jsonError(
+      'images_missing',
+      'An image uploaded in this session is missing from the review branch',
+      409,
+    );
+  }
+  return null;
+}
+
+/**
  * Ensures exactly one open pull request exists for the review branch and
  * returns its URL. A concurrent create (422) falls back to the existing PR.
  * `known` short-circuits the lookup when the caller just fetched it.
@@ -792,6 +846,7 @@ export const repositoryRoutes = {
       const body = (await request.json().catch(() => null)) as {
         content?: unknown;
         sha?: unknown;
+        uploadedPaths?: unknown;
       } | null;
       const content = typeof body?.content === 'string' ? body.content : null;
       const sha = typeof body?.sha === 'string' ? body.sha : null;
@@ -849,6 +904,16 @@ export const repositoryRoutes = {
             decodeSegment(repo),
             review.clientId,
           );
+          // Audit 2026-12-17, item 8: verify the session's uploaded images
+          // still exist on the (possibly rebuilt) branch before committing.
+          const missingImages = await checkUploadedPathsOnBranch(
+            client,
+            decodeSegment(owner),
+            decodeSegment(repo),
+            branch,
+            body?.uploadedPaths,
+          );
+          if (missingImages) return missingImages;
           const result = await client.writeFile(
             decodeSegment(owner),
             decodeSegment(repo),
@@ -1073,7 +1138,6 @@ export const repositoryRoutes = {
             status: 502,
           });
         }
-
 
         // Review mode: the image lands on the client's review branch (part
         // of the same pending change as their page edits) and the pull

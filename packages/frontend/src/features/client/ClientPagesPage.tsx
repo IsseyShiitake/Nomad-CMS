@@ -77,7 +77,11 @@ export function ClientPagesPage() {
     return (
       <section className="page client-pages">
         <div className="client-pages__hero">
-          <p className="client-pages__kicker">{m.client.expandHint}</p>
+          {/* The hint describes the LOAD, not the workspace: show it only
+              while loading, or it claims "your pages are loading" forever. */}
+          {(authLoading || isLoading) && (
+            <p className="client-pages__kicker">{m.client.expandHint}</p>
+          )}
           <h2 className="client-pages__guide">
             {fmt(m.client.welcome, { label: user?.login ?? '' })}
           </h2>

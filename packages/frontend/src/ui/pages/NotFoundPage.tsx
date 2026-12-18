@@ -13,7 +13,10 @@ export function NotFoundPage() {
       <h2 className="not-found__title">{m.notFound.title}</h2>
       <p className="not-found__body">{m.notFound.body}</p>
       <Link className="btn btn--primary not-found__action" to="/">
-        {m.nav.repositories}
+        {/* "/" redirects by role (admin → repositories, client → their
+            pages, signed out → login), so the label must not promise
+            "Repositories" to everyone. */}
+        {m.notFound.action}
       </Link>
     </section>
   );

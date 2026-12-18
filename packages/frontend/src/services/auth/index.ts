@@ -6,7 +6,7 @@
  * token and the user's public profile.
  */
 
-export { AuthProvider, useAuth } from './AuthContext';
+export { AuthProvider, useAuth, useGithubLogin } from './AuthContext';
 export type { AuthContextValue } from './AuthContext';
 export {
   clearPendingPlatformLogin,

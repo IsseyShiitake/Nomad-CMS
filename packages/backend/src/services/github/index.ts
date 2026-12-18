@@ -11,6 +11,7 @@ import { jsonError } from '../../core/http';
 import {
   GitHubClient,
   MergeConflictError,
+  RepositoryEmptyError,
   RateLimitError,
   TreeTruncatedError,
   GitHubError,
@@ -22,6 +23,7 @@ import {
 export {
   GitHubClient,
   MergeConflictError,
+  RepositoryEmptyError,
   RateLimitError,
   TreeTruncatedError,
   GitHubError,
@@ -67,6 +69,11 @@ export function mapGitHubError(
   }
   if (error instanceof TreeTruncatedError) {
     return jsonError('repo_too_large', 'Repository is too large to list fully.', 502);
+  }
+  if (error instanceof RepositoryEmptyError) {
+    // Not a conflict: the repo has no commits yet. The message guides the
+    // operator instead of implying someone else edited the file (B3).
+    return jsonError('repository_empty', error.message, 409);
   }
   if (error instanceof MergeConflictError) {
     return jsonError('merge_conflict', error.message, 409);

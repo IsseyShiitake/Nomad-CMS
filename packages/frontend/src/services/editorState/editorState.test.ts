@@ -1008,3 +1008,218 @@ describe('InMemoryEditorController shrink note (audit follow-up, D9)', () => {
     expect(controller.imageShrunkNote).toBeNull();
   });
 });
+
+describe('InMemoryEditorController missing-image guard (audit 2026-12-17, item 8)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // mockClear leaves once-queues and implementations in place; a failed
+    // test must not leak its unconsumed mocks into the next one.
+    vi.mocked(getPage).mockReset();
+    vi.mocked(savePage).mockReset();
+  });
+
+  function makeController() {
+    const counter = { count: 0 };
+    const imageManager: ImageManager = {
+      uploadImage: async (): Promise<ImageAsset> => {
+        counter.count += 1;
+        return {
+          path: 'images/uploaded.png',
+          name: 'uploaded.png',
+          size: 10,
+          mimeType: 'image/png',
+          sha: 'sha',
+          updatedAt: null,
+        };
+      },
+      listImages: async () => [],
+    };
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager,
+    });
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'index.html',
+      content: FIXTURE,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    return { controller, counter };
+  }
+
+  async function loadWithPendingUpload(controller: InMemoryEditorController) {
+    const document = await controller.loadPage('index.html', 'generic');
+    const img = document.elements.find((element) => element.tagName === 'img')!;
+    controller.registerImageUpload(
+      img.id,
+      new File([new Uint8Array([1])], 'pic.png', { type: 'image/png' }),
+    );
+  }
+
+  it('sends the session uploaded-paths set on every save and keeps it across a successful save', async () => {
+    const { controller } = makeController();
+    await loadWithPendingUpload(controller);
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[0]![5]).toEqual(['images/uploaded.png']);
+
+    // A second save with nothing new pending still declares the photo — the
+    // photo is still referenced by the page, so the follow-up A per-request
+    // filter keeps it in the request (the set is kept and cleared only on
+    // loadPage).
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[1]![5]).toEqual(['images/uploaded.png']);
+  });
+
+  it('clears the session set when a new document is loaded', async () => {
+    const { controller } = makeController();
+    await loadWithPendingUpload(controller);
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[0]![5]).toEqual(['images/uploaded.png']);
+
+    await controller.loadPage('index.html', 'generic');
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[1]![5]).toEqual([]);
+  });
+
+  it('re-uploads a pending file and retries once on 409 images_missing', async () => {
+    const { controller, counter } = makeController();
+    await loadWithPendingUpload(controller);
+    vi.mocked(savePage)
+      .mockRejectedValueOnce(new ApiClientError(409, 'images_missing', 'missing'))
+      .mockResolvedValueOnce({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save();
+
+    expect(controller.saveError).toBeNull();
+    expect(counter.count).toBe(2); // the pending file was re-uploaded
+    expect(vi.mocked(savePage)).toHaveBeenCalledTimes(2); // exactly one retry
+    expect(vi.mocked(savePage).mock.calls[1]![5]).toEqual(['images/uploaded.png']);
+    expect(controller.isDirty).toBe(false);
+  });
+
+  it('surfaces 409 images_missing without retrying when nothing is pending', async () => {
+    const { controller, counter } = makeController();
+    await loadWithPendingUpload(controller);
+    vi.mocked(savePage).mockResolvedValueOnce({ success: true, sha: 'sha-2', error: null });
+    await controller.save(); // an earlier save uploaded the image
+    expect(controller.saveError).toBeNull();
+
+    // The next save has nothing pending — the branch was rebuilt without
+    // the image uploaded earlier, and there is no local file to re-upload.
+    vi.mocked(savePage).mockRejectedValueOnce(
+      new ApiClientError(409, 'images_missing', 'missing'),
+    );
+    await controller.save();
+
+    expect(controller.saveError).toBe('images_missing');
+    expect(vi.mocked(savePage)).toHaveBeenCalledTimes(2); // no retry loop
+    expect(counter.count).toBe(1); // no re-upload
+  });
+
+  it('omits a stale uploaded path from the request once the photo is removed from the page (audit 2026-12-17, follow-up A)', async () => {
+    // Upload, save, remove the photo, save again. A stale path must not be
+    // sent: the serialized page no longer references it, and the server's
+    // 409 images_missing message's "remove the photo and save again" remedy
+    // depends on the removed path dropping out of the request.
+    const { controller } = makeController();
+    await loadWithPendingUpload(controller);
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save(); // uploads the photo, src updated
+    expect(vi.mocked(savePage).mock.calls[0]![5]).toEqual(['images/uploaded.png']);
+
+    // Remove the photo from the page.
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'delete', value: null });
+
+    await controller.save(); // second save — the photo is gone from the page
+    // The stale path must NOT be sent: the serialized page no longer
+    // references it.
+    expect(vi.mocked(savePage).mock.calls[1]![5]).toEqual([]);
+  });
+
+  it('re-declares the uploaded path after undoing the removal of the photo (audit 2026-12-18, checkpoint 2c)', async () => {
+    // Upload, save, remove the photo (the next save declares nothing), undo
+    // the removal, save again. The session set must survive the save that
+    // declared nothing: undo snapshots restore the document but not the
+    // set, so pruning the set on a save would lose the path forever and
+    // the item-8 guard would stop checking a photo the page references again.
+    const { controller } = makeController();
+    await loadWithPendingUpload(controller);
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[0]![5]).toEqual(['images/uploaded.png']);
+
+    const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
+    controller.applyEdit({ elementId: img.id, type: 'delete', value: null });
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[1]![5]).toEqual([]);
+
+    controller.undo();
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[2]![5]).toEqual(['images/uploaded.png']);
+  });
+
+  it('keeps a still-referenced uploaded path declared on a subfolder page (audit 2026-12-17, follow-up A)', async () => {
+    // A page at blog/post.html whose uploaded photo lives at the repo root
+    // (images/uploaded.png). The serialized content references it in
+    // page-relative form (../images/uploaded.png). The per-request filter
+    // must compare in the page-relative form — a naive
+    // content.includes(repoPath) gets subfolder cases wrong.
+    const counter = { count: 0 };
+    const imageManager: ImageManager = {
+      uploadImage: async (): Promise<ImageAsset> => {
+        counter.count += 1;
+        return {
+          path: 'images/uploaded.png',
+          name: 'uploaded.png',
+          size: 10,
+          mimeType: 'image/png',
+          sha: 'sha',
+          updatedAt: null,
+        };
+      },
+      listImages: async () => [],
+    };
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager,
+    });
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'blog/post.html',
+      content: FIXTURE,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+
+    const document = await controller.loadPage('blog/post.html', 'generic');
+    const img = document.elements.find((element) => element.tagName === 'img')!;
+    controller.registerImageUpload(
+      img.id,
+      new File([new Uint8Array([1])], 'pic.png', { type: 'image/png' }),
+    );
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save();
+
+    // The save must declare the REPOSITORY path (images/uploaded.png), not
+    // the page-relative form (../images/uploaded.png) that the content
+    // carries — the server checks repo paths against the branch tree.
+    expect(vi.mocked(savePage).mock.calls[0]![5]).toEqual(['images/uploaded.png']);
+    // Sanity: the serialized content does reference the page-relative form.
+    expect(vi.mocked(savePage).mock.calls[0]![3]).toContain('../images/uploaded.png');
+
+    // A second save with the photo still referenced must still declare it —
+    // or the item-8 guard would silently stop checking anything.
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[1]![5]).toEqual(['images/uploaded.png']);
+  });
+});

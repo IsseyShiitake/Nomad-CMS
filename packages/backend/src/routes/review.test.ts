@@ -424,6 +424,58 @@ describe('review workflow', () => {
     expect(pulls[0]!.label).toBe('ACME Corp');
   });
 
+  it('dedupes the queue across case-variant owner/repo spellings (audit 2026-12-17, item 12b)', async () => {
+    // Two accesses reference the SAME GitHub repository with different
+    // case: 'octocat/site' and 'Octocat/Site'. GitHub treats owner/repo
+    // case-insensitively, so both spellings resolve to the same repo and
+    // the same open PR. The old code keyed the listing map by the raw
+    // spelling — two entries, two listOpenPullRequests calls, the same PR
+    // pushed twice. The fix lower-cases the key and dedupes by
+    // repository + number.
+    await store.create({
+      clientId: 'acme-corp-2',
+      label: 'ACME Corp 2',
+      repo: { owner: 'Octocat', repo: 'Site' },
+      createdBy: 'octocat',
+      passwordHash: 'hash',
+      salt: 'salt',
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-11-09T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      requireApproval: true,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+
+    // Both case spellings answer the same open PR (GitHub is
+    // case-insensitive on owner/repo).
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+    const realFetch = fetchMock.getMockImplementation()!;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        // Normalize the case-variant repo path to the canonical one.
+        const normalized = url.replace('/repos/Octocat/Site/', '/repos/octocat/site/');
+        return realFetch(normalized, init);
+      }),
+    );
+
+    const response = await reviewRoutes.handle(
+      '/',
+      new Request('http://localhost/api/review', {
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    const pulls = await data<Array<{ number: number; owner: string; repo: string }>>(response);
+    // The PR must appear exactly ONCE, not once per case-variant access.
+    expect(pulls).toHaveLength(1);
+    expect(pulls[0]!.number).toBe(7);
+  });
+
   it('still lists an open PR after approval mode is toggled OFF (audit 2026-11-15)', async () => {
     // The PR stays open on GitHub and must stay actionable in the queue —
     // hiding it stranded the change until the next save overwrote it.

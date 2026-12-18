@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Link, useParams } from 'react-router';
 import type { PageSummary, Repository, RepositoryFile } from '@cms/shared';
-import { listContents, listPages } from '@/api';
+import { listContents, listPages, ApiClientError } from '@/api';
 import { PublishPanel } from '@/features/publish/PublishPanel';
-import { useAuth } from '@/services/auth';
+import { useAuth, useGithubLogin } from '@/services/auth';
 import { useI18n } from '@/i18n';
 import { Card } from '@/ui/components/Card';
 import { ErrorBanner } from '@/ui/components/ErrorBanner';
@@ -47,12 +47,19 @@ export function PagesPage() {
   const { m } = useI18n();
   const { owner = '', repo = '' } = useParams<NavState>();
   const { isAuthenticated, isLoading: authLoading, login } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
 
   const [htmlFiles, setHtmlFiles] = useState<PageSummary[]>([]);
   const [contents, setContents] = useState<RepositoryFile[]>([]);
   const [currentPath, setCurrentPath] = useState('');
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // Two independent error slots (review 2026-12-15, finding 6): the pages
+  // listing and the contents listing fail separately, and neither failure
+  // may hide the other — a shared slot let the later failure overwrite the
+  // earlier guidance (the empty-repository hint vanished behind a
+  // contents error and vice versa). Each load clears only its own slot.
+  const [pagesError, setPagesError] = useState<string | null>(null);
+  const [contentsError, setContentsError] = useState<string | null>(null);
 
   // Search filtering.
   const [searchQuery, setSearchQuery] = useState('');
@@ -71,29 +78,66 @@ export function PagesPage() {
     updatedAt: '',
   };
 
+  // Out-of-order guards (audit 2026-12-14): each loader numbers its runs,
+  // and an answer that is not the latest is ignored — a slow folder listing
+  // must never overwrite the folder the user has since navigated to.
+  const pagesRequestRef = useRef(0);
+  const contentsRequestRef = useRef(0);
+
+  // A repository change re-uses this component instance (same route, other
+  // params): reset every piece of per-repository state so the previous
+  // repository's files, folder, search and errors never show. Declared
+  // before the load effects so a fresh repository starts from zero.
+  useEffect(() => {
+    setHtmlFiles([]);
+    setContents([]);
+    setCurrentPath('');
+    setSearchQuery('');
+    setPagesError(null);
+    setContentsError(null);
+  }, [owner, repo]);
+
   // Load discovered HTML files for the repository. Drives the page-level
-  // loading state so the spinner reflects a real load.
+  // loading state so the spinner reflects a real load. An EMPTY repository
+  // gets its own guidance — "modified on the remote" would send the
+  // operator hunting for a conflict that does not exist (B3).
   const loadPages = useCallback(async () => {
     if (!isAuthenticated) return;
+    const requestId = ++pagesRequestRef.current;
     setIsLoading(true);
-    setError(null);
+    setPagesError(null);
     try {
-      setHtmlFiles(await listPages(owner, repo));
-    } catch {
-      setError(m.pages.loadFailed);
+      const files = await listPages(owner, repo);
+      if (requestId !== pagesRequestRef.current) return;
+      setHtmlFiles(files);
+    } catch (err) {
+      if (requestId !== pagesRequestRef.current) return;
+      setPagesError(
+        err instanceof ApiClientError && err.code === 'repository_empty'
+          ? m.pages.emptyRepository
+          : m.pages.loadFailed,
+      );
     } finally {
-      setIsLoading(false);
+      if (requestId === pagesRequestRef.current) setIsLoading(false);
     }
   }, [owner, repo, isAuthenticated, m]);
 
   // Load directory contents at the current path. Re-runs on directory
-  // navigation without toggling the page-level spinner.
+  // navigation without toggling the page-level spinner. The listing is
+  // cleared while loading, and a failed folder load leaves no stale files.
   const loadContents = useCallback(async () => {
     if (!isAuthenticated) return;
+    const requestId = ++contentsRequestRef.current;
+    setContents([]);
+    setContentsError(null);
     try {
-      setContents(await listContents(owner, repo, currentPath));
+      const result = await listContents(owner, repo, currentPath);
+      if (requestId !== contentsRequestRef.current) return;
+      setContents(result);
     } catch {
-      setError(m.pages.contentsFailed);
+      if (requestId !== contentsRequestRef.current) return;
+      setContents([]);
+      setContentsError(m.pages.contentsFailed);
     }
   }, [owner, repo, currentPath, isAuthenticated, m]);
 
@@ -105,10 +149,11 @@ export function PagesPage() {
     void loadContents();
   }, [loadContents]);
 
-  /** Navigates into a directory. */
+  /** Navigates into a directory. Folder navigation clears only the
+   * contents error — the pages listing (and its guidance) is untouched. */
   const enterDirectory = (path: string) => {
     setCurrentPath(path);
-    setError(null);
+    setContentsError(null);
   };
 
   /** Navigates to the parent directory. */
@@ -116,7 +161,7 @@ export function PagesPage() {
     const parts = currentPath.split('/').filter(Boolean);
     parts.pop();
     setCurrentPath(parts.join('/'));
-    setError(null);
+    setContentsError(null);
   };
 
   const directories = contents.filter((file) => file.type === 'dir');
@@ -137,9 +182,14 @@ export function PagesPage() {
       <section className="auth-card">
         <h2>{m.auth.signInToBrowseTitle}</h2>
         <p>{m.auth.signInToBrowseBody}</p>
-        <button type="button" className="btn btn--primary" onClick={login}>
+        <button type="button" className="btn btn--primary" onClick={handleLogin}>
           {m.header.signInGithub}
         </button>
+        {loginError && (
+          <p className="auth-card__error" role="alert">
+            {loginError}
+          </p>
+        )}
         <Link className="auth-card__client-link" to="/login">
           {m.auth.clientLink}
         </Link>
@@ -162,7 +212,12 @@ export function PagesPage() {
         </Link>
       </div>
 
-      {error && <ErrorBanner onDismiss={() => setError(null)}>{error}</ErrorBanner>}
+      {pagesError && (
+        <ErrorBanner onDismiss={() => setPagesError(null)}>{pagesError}</ErrorBanner>
+      )}
+      {contentsError && (
+        <ErrorBanner onDismiss={() => setContentsError(null)}>{contentsError}</ErrorBanner>
+      )}
 
       <div className="pages-columns">
         <Card className="pages-card pages-webpages">

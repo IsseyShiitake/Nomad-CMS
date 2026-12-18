@@ -116,4 +116,24 @@ describe('HostingPlatformsCard', () => {
     // No login button once the platform is connected.
     expect(screen.queryByText('Log in with Cloudflare Pages')).toBeNull();
   });
+
+  it('disables the Cloudflare submit while the account id is blank (audit 2026-12-14)', async () => {
+    vi.mocked(listDeployConnections).mockResolvedValue([]);
+    vi.mocked(getPlatformOAuthStatus).mockResolvedValue([
+      { platform: 'cloudflare', available: false },
+      { platform: 'vercel', available: false },
+    ]);
+
+    renderCard();
+    const account = await screen.findByPlaceholderText('Account ID');
+    const form = account.closest('form') as HTMLFormElement;
+    const token = form.querySelector('input[type="password"]') as HTMLInputElement;
+    const submit = form.querySelector('button[type="submit"]') as HTMLButtonElement;
+
+    fireEvent.change(token, { target: { value: 'cf-token' } });
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.change(account, { target: { value: 'acct-123' } });
+    expect(submit.disabled).toBe(false);
+  });
 });

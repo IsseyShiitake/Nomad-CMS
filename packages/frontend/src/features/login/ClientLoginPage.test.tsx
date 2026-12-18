@@ -190,4 +190,26 @@ describe('ClientLoginPage backing token', () => {
       ).not.toBeNull();
     });
   });
+
+  it('shows the rate-limit message, not a wrong-password message, on a 429 (audit 2026-12-14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(null);
+    vi.mocked(clientLogin).mockRejectedValue(new ApiClientError(429, 'rate_limited', 'slow down'));
+
+    renderPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /client/i }));
+
+    fireEvent.change(await screen.findByLabelText('Access ID'), {
+      target: { value: 'acme-x1y2' },
+    });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'whatever' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Too many sign-in attempts. Wait a moment, then try again.'),
+      ).not.toBeNull();
+    });
+    expect(screen.queryByText('Invalid access ID or password.')).toBeNull();
+  });
 });

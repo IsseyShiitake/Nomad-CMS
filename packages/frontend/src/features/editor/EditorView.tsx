@@ -8,7 +8,7 @@ import { DomHtmlParser } from '@/services/htmlParser';
 import { ApiClientError, getDeployLinks, getDeployRun, publishRepository } from '@/api';
 import { config } from '@/config';
 import { fmt, useI18n } from '@/i18n';
-import { useAuth } from '@/services/auth';
+import { useAuth, useGithubLogin } from '@/services/auth';
 import {
   PUBLISH_POLL_INTERVAL_MS,
   PUBLISH_POLL_TIMEOUT_MS,
@@ -61,9 +61,12 @@ export function describeSaveError(code: string | null, m: Messages): string | nu
   if (code === 'review_closed') return m.editor.reviewClosed;
   if (code === 'rate_limited') return m.editor.saveRateLimited;
   if (code === 'image_unreadable') return m.editor.imageUnreadable;
+  if (code === 'edit_alt_only_images') return m.editor.editAltOnlyImages;
+  if (code === 'alt_value_required') return m.editor.altValueRequired;
   if (code === 'placeholder_image') return m.editor.placeholderImageBlocked;
   if (code === 'placeholder_text') return m.editor.placeholderTextBlocked;
   if (code === 'image_src_missing') return m.editor.imageSrcMissing;
+  if (code === 'images_missing') return m.editor.imagesMissing;
   if (code === 'file_too_large' || code === 'invalid_content' || code === 'invalid_path' || code === 'repo_too_large') {
     return m.editor.saveRejected;
   }
@@ -124,14 +127,16 @@ export function EditorView({
 }) {
   const { m, locale } = useI18n();
   const { isAuthenticated, isLoading: authLoading, isAdmin, login, session } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
 
   // Auto-publish: after a successful save, trigger production deployments on
   // every platform linked to the repository (admin sessions only; the panel
   // on the pages list offers a manual button for everything else). The note
   // tracks the run the trigger started (audit 2026-12-14): "Live at …" is
-  // printed only when THOSE deployments succeed — the old code showed the
-  // linked project's address as live as soon as the trigger was accepted,
-  // which is the previous build while the new one is queued.
+  // printed only when the trigger started with NO failures and every
+  // deployment of the run settled success — a partial failure at the
+  // trigger or in the run reads as "did not finish" (finding 5), and the
+  // pages-list panel names the failing platform.
   const [publishNote, setPublishNote] = useState<string | null>(null);
   /** False once the editor unmounted — stops the run-polling note updates. */
   const publishAliveRef = useRef(true);
@@ -151,9 +156,12 @@ export function EditorView({
         return;
       }
       const outcome = await publishRepository(owner, repo);
-      if (outcome.deployments.length === 0) {
-        // Nothing started (all platforms failed to trigger): the failures
-        // live on the pages-list panel.
+      if (outcome.deployments.length === 0 || outcome.failures.length > 0) {
+        // Incomplete at the trigger: nothing started at all, or one
+        // platform failed to publish while others were queued. Either way
+        // the run can never read as a clean success — "Live at" stays off
+        // whatever the started platforms settle as (finding 5); the
+        // pages-list panel names the failures.
         setPublishNote(m.deploy.autoPublishIncomplete);
         return;
       }
@@ -176,8 +184,18 @@ export function EditorView({
             (deployment) => !SETTLED_DEPLOY_STATES.includes(deployment.state),
           );
           if (unsettled.length === 0) {
-            const live =
-              run.deployments.find((deployment) => deployment.state === 'success') ?? null;
+            // A failed or canceled deployment — or a failure the run
+            // record carries next to them (finding 5) — makes the whole
+            // run incomplete: "Live at" must never print while anything
+            // failed, even when another platform succeeded (the
+            // pages-list panel names the failures).
+            const failed =
+              run.deployments.some(
+                (deployment) => deployment.state === 'error' || deployment.state === 'canceled',
+              ) || run.failures.length > 0;
+            const live = failed
+              ? null
+              : (run.deployments.find((deployment) => deployment.state === 'success') ?? null);
             if (live?.url) {
               setPublishNote(fmt(m.deploy.liveAt, { url: live.url }));
             } else {
@@ -233,11 +251,15 @@ export function EditorView({
   const [highlight, setHighlight] = useState(true);
   const [device, setDevice] = useState<DevicePreset>('desktop');
   const [zoom, setZoom] = useState<number | null>(null);
-  // The element the user last activated (preview click or panel row click).
-  const [activeElementId, setActiveElementId] = useState<string | null>(null);
+  // The element the user last activated (preview click or panel row click),
+  // held as the position-independent UID (audit 2026-12-17): a selector id
+  // is renumbered by the next insert, so a uid-keyed selection follows the
+  // SAME element while id-keyed one jumped to whichever element inherited
+  // the old selector position.
+  const [activeElementUid, setActiveElementUid] = useState<string | null>(null);
   // Element whose preview area the iframe should scroll to (set on
   // panel-initiated activations; cleared when highlighting is turned off).
-  const [previewScrollId, setPreviewScrollId] = useState<string | null>(null);
+  const [previewScrollUid, setPreviewScrollUid] = useState<string | null>(null);
   // Element mode: editable blocks by default, falling back to beacons when
   // the page has no data-editable markup.
   const [scanMode, setScanMode] = useState<ScanMode>('editable');
@@ -311,11 +333,18 @@ export function EditorView({
   // true-device vh proportions).
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   /** Activates an element: highlights its panel row (and centers it) and,
-   * when triggered from the panel, scrolls the preview to its area. */
-  const activateElement = useCallback((elementId: string, fromPanel: boolean) => {
-    setActiveElementId(elementId);
-    if (fromPanel) setPreviewScrollId(elementId);
-  }, []);
+   * when triggered from the panel, scrolls the preview to its area. Panel
+   * rows and preview stamps both speak selector ids; the stored identity is
+   * the element's uid so the selection survives structural edits (audit
+   * 2026-12-17). */
+  const activateElement = useCallback(
+    (elementId: string, fromPanel: boolean) => {
+      const uid = elements.find((element) => element.id === elementId)?.uid ?? null;
+      setActiveElementUid(uid);
+      if (fromPanel) setPreviewScrollUid(uid);
+    },
+    [elements],
+  );
   /** Attaches the preview click listener to the inner document — the iframe
    * element's own onClick never sees clicks inside its browsing context. */
   const handleIframeLoad = useCallback(() => {
@@ -376,8 +405,8 @@ export function EditorView({
           setSourceHtml(document.sourceHtml);
         }
         setIsDirty(controller.isDirty);
-        setActiveElementId(null);
-        setPreviewScrollId(null);
+        setActiveElementUid(null);
+        setPreviewScrollUid(null);
         // Refresh the reuse picker (additive — a listing failure just
         // empties it; the load itself already succeeded).
         void controller.loadImages().then(() => {
@@ -393,8 +422,8 @@ export function EditorView({
             ? messagesRef.current.client.backingTokenInvalid
             : messagesRef.current.editor.loadFailed,
         );
-        setActiveElementId(null);
-        setPreviewScrollId(null);
+        setActiveElementUid(null);
+        setPreviewScrollUid(null);
       })
       .finally(() => {
         if (!cancelled) setIsLoading(false);
@@ -505,6 +534,8 @@ export function EditorView({
       onReplaceImage: (elementId, src) =>
         applyAndSync({ elementId, type: 'replace-image', value: src }),
       onImageFile: (elementId, file) => handleImageFile(elementId, file),
+      onEditAlt: (elementId, value) =>
+        applyAndSync({ elementId, type: 'edit-alt', value }),
       onInsertAbove: (elementId, insertTag: InsertableTag) =>
         applyAndSync({ elementId, type: 'insert-above', value: null, insertTag }),
       onInsertBelow: (elementId, insertTag: InsertableTag) =>
@@ -530,19 +561,25 @@ export function EditorView({
   );
 
   // Panel-initiated activation: scroll the matching (stamped) preview area
-  // into view inside the iframe. Re-runs on every srcDoc reload, so the
-  // selection keeps following the element across edits.
+  // into view inside the iframe. The scroll target is resolved from the
+  // stored UID to the element's CURRENT selector id — the stamps carry
+  // selector ids, which an insert renumbers (audit 2026-12-17) — and the
+  // effect re-runs on every srcDoc reload, so the selection keeps following
+  // the same element across edits.
+  const previewScrollElement = previewScrollUid
+    ? elements.find((element) => element.uid === previewScrollUid) ?? null
+    : null;
   useEffect(() => {
-    if (!previewScrollId) return;
+    if (!previewScrollElement) return;
     const doc = iframeRef.current?.contentDocument;
     if (!doc) return; // jsdom
     // Exact attribute match (ids embed spaces/`>`, so querySelectorAll +
     // comparison beats any selector-escaping trick).
     const target = Array.from(doc.querySelectorAll('[data-cms-element-id]')).find(
-      (el) => el.getAttribute('data-cms-element-id') === previewScrollId,
+      (el) => el.getAttribute('data-cms-element-id') === previewScrollElement.id,
     );
     target?.scrollIntoView?.({ block: 'center' });
-  }, [previewScrollId, srcDoc]);
+  }, [previewScrollElement, srcDoc]);
 
   if (authLoading) return <Spinner />;
   if (!isAuthenticated) {
@@ -550,9 +587,14 @@ export function EditorView({
       <section className="auth-card">
         <h2>{m.auth.signInToEditTitle}</h2>
         <p>{m.auth.signInToEditBody}</p>
-        <button type="button" className="btn btn--primary" onClick={login}>
+        <button type="button" className="btn btn--primary" onClick={handleLogin}>
           {m.header.signInGithub}
         </button>
+        {loginError && (
+          <p className="auth-card__error" role="alert">
+            {loginError}
+          </p>
+        )}
         <Link className="auth-card__client-link" to="/login">
           {m.auth.clientLink}
         </Link>
@@ -623,12 +665,16 @@ export function EditorView({
             <ul className="editor__list">
               {elements.map((element) => (
                 <ElementEditor
-                  key={element.id}
+                  // Keyed by uid (audit 2026-12-17): selector ids renumber on
+                  // the next insert, which remounted rows and reset their
+                  // local state (a picked file's label) — or handed the old
+                  // row's identity to the newly inserted element.
+                  key={element.uid}
                   element={element}
                   callbacks={callbacks}
                   images={images}
                   pagePath={path}
-                  isActive={element.id === activeElementId}
+                  isActive={element.uid === activeElementUid}
                   onActivate={(id) => activateElement(id, true)}
                 />
               ))}
@@ -671,8 +717,8 @@ export function EditorView({
                 onChange={(event) => {
                   setHighlight(event.target.checked);
                   if (!event.target.checked) {
-                    setActiveElementId(null);
-                    setPreviewScrollId(null);
+                    setActiveElementUid(null);
+                    setPreviewScrollUid(null);
                   }
                 }}
               />

@@ -85,6 +85,12 @@ const BOOTSTRAP_KEY = 'bootstrap:session-key';
  * of every auth-family request, and the per-call KV read it used to spend —
  * even with the secret set — let an anonymous request loop burn the Free
  * plan's 100,000 reads/day on nothing.
+ *
+ * Consequence of the per-isolate cache (audit 2026-12-17, item 13): in the
+ * two-concurrent-first-boot race above, the LOSING isolate keeps its own
+ * generated key until that isolate ends — it never re-reads KV to discover
+ * the winner's key. Any record the loser encrypts before it dies is
+ * unreadable to the winner (and every later isolate), and vice versa.
  */
 const resolvedKeyCache = new Map<KVNamespace, { secret: string | null; key: string }>();
 /** Namespaces already warned about running on a self-provisioned key. */

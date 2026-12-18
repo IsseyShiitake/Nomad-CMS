@@ -31,10 +31,10 @@ jobs:
       - name: Test
         run: npm test
 
-      # implements.md §7: the single-file bundle's size is pinned. The
-      # budget leaves headroom over the current ~687 KiB raw; a breach
-      # means the inlined-UI bundle is creeping toward the Workers
-      # free-plan limit and must be trimmed before release.
+      # The single-file bundle's size is pinned: a voluntary regression
+      # budget (well under the Workers free-plan cap), not a hard limit —
+      # a breach means the inlined-UI bundle is creeping and must be
+      # trimmed before release.
       - name: Single-file bundle size pin
         run: |
           npm run build:single

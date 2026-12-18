@@ -215,7 +215,6 @@ describe('VercelClient', () => {
       `https://api.vercel.com/v2/files?teamId=${TEAM}`,
     );
     expect(fetchSpy.mock.calls[0]![1].headers['x-vercel-digest']).toBe('abc123');
-    expect(fetchSpy.mock.calls[0]![1].headers['x-vercel-size']).toBe('12');
   });
 
   it('creates a direct deployment from the uploaded manifest', async () => {

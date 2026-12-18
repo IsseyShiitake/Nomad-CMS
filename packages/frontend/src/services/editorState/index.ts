@@ -39,6 +39,10 @@ const MAPPED_SAVE_CODES = new Set([
   // rejected while this save was in flight — the editor stays dirty and
   // the next save submits the change anew.
   'review_closed',
+  // Backend-only (audit 2026-12-17, item 8): the review branch was rebuilt
+  // without an image this session uploaded. Retried once when a pending
+  // file can be re-uploaded; otherwise surfaced with its own copy.
+  'images_missing',
 ]);
 
 /**
@@ -50,6 +54,8 @@ const PARSER_ERROR_CODES: Record<string, string> = {
   'Element not found.': 'element_not_found',
   'Text value is required.': 'text_value_required',
   'Image src is required.': 'image_src_required',
+  'Alt text is only available for images.': 'edit_alt_only_images',
+  'Alt value is required.': 'alt_value_required',
   'Text editing is not available for images.': 'text_edit_not_for_images',
   'Image replacement is only available for images.': 'replace_image_only_images',
   'An element type is required for insertion.': 'insert_tag_required',
@@ -200,6 +206,21 @@ export class InMemoryEditorController implements EditorController {
   private committedImagePaths = new Map<string, string>();
 
   /**
+   * Repository paths this editor session uploaded for the CURRENT document
+   * (audit 2026-12-17, item 8). Each save declares only the paths the
+   * serialized page still references, so the backend can verify each image
+   * still exists on the review branch before committing — a rejected review
+   * deletes the branch and the next save rebuilds it from production,
+   * orphaning earlier uploads. The set itself is session-level: cleared
+   * only when a new document is loaded, never pruned by a save. The request
+   * is filtered per save (audit 2026-12-18, checkpoint 2c — follow-up A's
+   * pruning was reversed: removing the path from the set made a photo that
+   * came back via undo undeclared, disabling the item-8 guard; a stale path
+   * must still not be re-sent or the 409 copy's second remedy is a dead end).
+   */
+  private uploadedImagePaths = new Set<string>();
+
+  /**
    * Flatten risks recorded at EDIT time: an element whose pre-edit state had
    * flattenable children (inline markup or structural content) and whose
    * text was changed. Keyed by the id AT EDIT TIME and carrying its own
@@ -255,6 +276,7 @@ export class InMemoryEditorController implements EditorController {
     this.pendingApprovalUrl = null;
     this.pendingImageUploads.clear();
     this.committedImagePaths.clear();
+    this.uploadedImagePaths.clear();
     this.flattenRisks.clear();
     this.undoStack.length = 0;
     this.canUndo = false;
@@ -487,80 +509,27 @@ export class InMemoryEditorController implements EditorController {
     this.imageShrunkNote = null;
 
     try {
-      // Phase 1 — upload pending images. Reuse paths already committed in a
-      // prior (failed) attempt so retries are idempotent and do not create
-      // duplicate image blobs in the repository. Entries are keyed by uid;
-      // an entry whose element is no longer in the document (a stale entry
-      // that slipped past pruning) is skipped, never thrown on.
-      const srcUpdates = new Map<string, string>();
-      for (const [uid, file] of this.pendingImageUploads) {
-        if (!this.document.elements.some((element) => element.uid === uid)) continue;
-        const existing = this.committedImagePaths.get(uid);
-        let path: string;
-        if (existing) {
-          path = existing;
+      try {
+        await this.commitSave();
+      } catch (error) {
+        // Audit 2026-12-17, item 8: a 409 images_missing means the review
+        // branch was rebuilt (a rejection landed) without an image this
+        // session uploaded. When a pending file can be re-uploaded, drop
+        // the committed-path cache and retry ONCE — the re-upload puts the
+        // image back on the rebuilt branch. A second images_missing (or
+        // nothing pending to re-upload: the missing image was uploaded in
+        // an earlier save) propagates and surfaces; never loop.
+        if (
+          error instanceof ApiClientError &&
+          error.code === 'images_missing' &&
+          this.pendingImageUploads.size > 0
+        ) {
+          this.committedImagePaths.clear();
+          await this.commitSave();
         } else {
-          const asset = await this.imageManager.uploadImage(this.owner, this.repo, file);
-          // The manager shrinks oversize photos (D9); a committed asset
-          // smaller than the queued file means that happened — the editor
-          // tells the person (the original stays only on their device).
-          if (asset.size < file.size && !this.imageShrunkNote) {
-            this.imageShrunkNote = { fromBytes: file.size, toBytes: asset.size };
-          }
-          path = asset.path;
+          throw error;
         }
-        this.committedImagePaths.set(uid, path);
-        srcUpdates.set(uid, path);
       }
-
-      // Phase 2 — apply src updates and serialize the final HTML. The src
-      // written into the page must be relative to the PAGE's folder: the
-      // upload answers with a repository path, which the browser would
-      // resolve against the page's folder (audit 2026-12-14, T8). Each
-      // element's CURRENT selector id is resolved by uid — structural edits
-      // since the upload was queued may have renumbered it.
-      let document = this.document;
-      for (const [uid, src] of srcUpdates) {
-        const element = document.elements.find((entry) => entry.uid === uid);
-        if (!element) continue;
-        const outcome = this.parser.apply(document, {
-          elementId: element.id,
-          type: 'replace-image',
-          value: toPageRelativePath(src, this.pagePath),
-        });
-        if (outcome.error) {
-          throw new Error(outcome.error);
-        }
-        document = outcome.document!;
-      }
-      const content = this.parser.serialize(document);
-
-      // Phase 3 — commit the HTML.
-      const result = await savePage(
-        this.owner,
-        this.repo,
-        this.pagePath,
-        content,
-        this.fileSha,
-      );
-
-      if (!result.success) {
-        throw new Error(result.error ?? 'Failed to save the page.');
-      }
-
-      // Success — refresh state. The undo history is kept so the
-      // user can continue undoing edits after a successful save.
-      this.document = document;
-      this.fileSha = result.sha;
-      this.isDirty = false;
-      this.pendingApprovalUrl = result.pendingApproval ? (result.prUrl ?? null) : null;
-      this.pendingImageUploads.clear();
-      this.committedImagePaths.clear();
-      // The flattening edits are now committed; the re-parsed elements no
-      // longer carry the markup, so the risks are realized and cleared.
-      this.flattenRisks.clear();
-      // Refresh the picker listing (the save may have uploaded new images).
-      void this.loadImages();
     } catch (error) {
       // Machine codes, not copy: the UI maps codes to localized strings
       // (describeSaveError). Non-API errors (parser invariants, network
@@ -574,5 +543,114 @@ export class InMemoryEditorController implements EditorController {
     } finally {
       this.isSaving = false;
     }
+  }
+
+  /** One save attempt: upload pending images, serialize, commit the HTML. */
+  private async commitSave(): Promise<void> {
+    // Phase 1 — upload pending images. Reuse paths already committed in a
+    // prior (failed) attempt so retries are idempotent and do not create
+    // duplicate image blobs in the repository. Entries are keyed by uid;
+    // an entry whose element is no longer in the document (a stale entry
+    // that slipped past pruning) is skipped, never thrown on.
+    const srcUpdates = new Map<string, string>();
+    for (const [uid, file] of this.pendingImageUploads) {
+      if (!this.document?.elements.some((element) => element.uid === uid)) continue;
+      const existing = this.committedImagePaths.get(uid);
+      let path: string;
+      if (existing) {
+        path = existing;
+      } else {
+        const asset = await this.imageManager.uploadImage(this.owner, this.repo, file);
+        // The manager shrinks oversize photos (D9); a committed asset
+        // smaller than the queued file means that happened — the editor
+        // tells the person (the original stays only on their device).
+        if (asset.size < file.size && !this.imageShrunkNote) {
+          this.imageShrunkNote = { fromBytes: file.size, toBytes: asset.size };
+        }
+        path = asset.path;
+        // Item 8: remember every path this session uploaded for the current
+        // document — sent with every save as uploadedPaths.
+        this.uploadedImagePaths.add(asset.path);
+      }
+      this.committedImagePaths.set(uid, path);
+      srcUpdates.set(uid, path);
+    }
+
+    // Phase 2 — apply src updates and serialize the final HTML. The src
+    // written into the page must be relative to the PAGE's folder: the
+    // upload answers with a repository path, which the browser would
+    // resolve against the page's folder (audit 2026-12-14, T8). Each
+    // element's CURRENT selector id is resolved by uid — structural edits
+    // since the upload was queued may have renumbered it.
+    let document = this.document!;
+    for (const [uid, src] of srcUpdates) {
+      const element = document.elements.find((entry) => entry.uid === uid);
+      if (!element) continue;
+      const outcome = this.parser.apply(document, {
+        elementId: element.id,
+        type: 'replace-image',
+        value: toPageRelativePath(src, this.pagePath),
+      });
+      if (outcome.error) {
+        throw new Error(outcome.error);
+      }
+      document = outcome.document!;
+    }
+    const content = this.parser.serialize(document);
+
+    // Audit 2026-12-17, follow-up A, corrected 2026-12-18 (checkpoint 2c):
+    // filter the REQUEST to the paths the serialized page STILL references,
+    // never the session set itself. The set holds repository paths; the
+    // content holds page-relative paths — compare in the page-relative form
+    // (a naive content.includes(repoPath) gets subfolder pages wrong). A
+    // photo still referenced must stay declared, or the item-8 guard
+    // silently stops checking anything; a photo removed from the page must
+    // drop out of the request, or every later save re-sends the stale path
+    // and the server's 409 images_missing makes the copy's "remove the photo
+    // and save again" remedy a dead end. Do not assign this filtered set
+    // back: a path that leaves the page can come back via undo, and the undo
+    // snapshots do not carry the session set.
+    const stillReferenced = new Set<string>();
+    if (this.uploadedImagePaths.size > 0) {
+      for (const repoPath of this.uploadedImagePaths) {
+        if (content.includes(toPageRelativePath(repoPath, this.pagePath))) {
+          stillReferenced.add(repoPath);
+        }
+      }
+    }
+
+    // Phase 3 — commit the HTML, declaring this session's uploaded paths
+    // (item 8) so a review-mode save can verify them against the branch.
+    const result = await savePage(
+      this.owner,
+      this.repo,
+      this.pagePath,
+      content,
+      this.fileSha,
+      [...stillReferenced],
+    );
+
+    if (!result.success) {
+      throw new Error(result.error ?? 'Failed to save the page.');
+    }
+
+    // Success — refresh state. The undo history is kept so the
+    // user can continue undoing edits after a successful save.
+    this.document = document;
+    this.fileSha = result.sha;
+    this.isDirty = false;
+    this.pendingApprovalUrl = result.pendingApproval ? (result.prUrl ?? null) : null;
+    this.pendingImageUploads.clear();
+    this.committedImagePaths.clear();
+    // NOTE: uploadedImagePaths is NOT cleared here (item 8) — it is
+    // session-level for the current document, cleared on loadPage. Each
+    // request declares the still-referenced subset (follow-up A, corrected
+    // in checkpoint 2c: filter the request, never prune the set, so an
+    // undone removal can re-declare the photo).
+    // The flattening edits are now committed; the re-parsed elements no
+    // longer carry the markup, so the risks are realized and cleared.
+    this.flattenRisks.clear();
+    // Refresh the picker listing (the save may have uploaded new images).
+    void this.loadImages();
   }
 }

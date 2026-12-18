@@ -190,6 +190,16 @@ export class TreeTruncatedError extends Error {
   }
 }
 
+/** Thrown when the git repository has no commits yet: GitHub answers 409
+ * "Git Repository is empty" for every contents/tree call. Distinct from a
+ * sha-mismatch 409 so the UI can guide the operator (audit 2026-12-14, B3). */
+export class RepositoryEmptyError extends Error {
+  constructor(message = 'The repository is empty — add an index.html on GitHub first.') {
+    super(message);
+    this.name = 'RepositoryEmptyError';
+  }
+}
+
 /** GitHub API client bound to a single user token. */
 export class GitHubClient {
   private static readonly API_BASE = 'https://api.github.com';
@@ -220,9 +230,15 @@ export class GitHubClient {
     });
 
     if (!response.ok) {
-      // A 409 from the contents API means the file's sha no longer matches
-      // the remote — a merge conflict.
+      // A 409 from the contents API is either a sha mismatch (merge
+      // conflict) or an EMPTY repository — GitHub answers every contents
+      // call on a commitless repo with 409 "Git Repository is empty".
+      // The two need different guidance, so the body decides (B3).
       if (response.status === 409) {
+        const detail = await response.text().catch(() => '');
+        if (/empty/i.test(detail)) {
+          throw new RepositoryEmptyError();
+        }
         throw new MergeConflictError();
       }
       // GitHub signals rate limiting with HTTP 429, or 403 plus
@@ -295,8 +311,9 @@ export class GitHubClient {
    * tree that already shows an HTML blob is a definite yes; truncated
    * with no hit is inconclusive, so it still reports yes (a repo is
    * never hidden on a technicality). GitHub answers HTTP 409 for an
-   * empty repository — request() shapes that as MergeConflictError —
-   * which is a definite no. */
+   * empty repository — request() shapes that as MergeConflictError (sha
+   * conflicts) or RepositoryEmptyError (a commitless repo) — either is a
+   * definite no. */
   async hasHtmlFiles(owner: string, repo: string): Promise<boolean> {
     let data: GitHubTree;
     try {
@@ -304,7 +321,7 @@ export class GitHubClient {
         `/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`,
       );
     } catch (error) {
-      if (error instanceof MergeConflictError) {
+      if (error instanceof MergeConflictError || error instanceof RepositoryEmptyError) {
         return false;
       }
       throw error;

@@ -351,6 +351,27 @@ describe('ConnectionStore status split (audit 2026-12-14)', () => {
     expect(store.has('deploy-status:octocat:cloudflare')).toBe(false);
   });
 
+  it('delete() removes a corrupt (undecryptable) credential — raw key check, not get() (audit 2026-12-17, item 12c)', async () => {
+    // A record whose ciphertext cannot be decrypted (rotated key, tampered
+    // value). get() fails closed and returns null — the OLD delete() took
+    // that null as "no connection" and returned false WITHOUT deleting
+    // anything, leaving an undeletable orphan. The fix checks the RAW
+    // credential key for existence (as touch() does) and deletes both keys
+    // regardless of decryptability.
+    const { kv, store } = mockKv();
+    const connections = new ConnectionStore(kv, KEY);
+    store.set('deploy:octocat:cloudflare', JSON.stringify({ token: 'AAAA@@@@not-base64' }));
+    store.set('deploy-status:octocat:cloudflare', JSON.stringify({ tokenInvalid: true }));
+
+    // get() fails closed on the corrupt ciphertext.
+    expect(await connections.get('octocat', 'cloudflare')).toBeNull();
+
+    // delete() must still remove both keys and report true.
+    expect(await connections.delete('octocat', 'cloudflare')).toBe(true);
+    expect(store.has('deploy:octocat:cloudflare')).toBe(false);
+    expect(store.has('deploy-status:octocat:cloudflare')).toBe(false);
+  });
+
   it('touch() skips the status write when the credential is gone (no orphan status)', async () => {
     const { kv, store } = mockKv();
     const connections = new ConnectionStore(kv, KEY);

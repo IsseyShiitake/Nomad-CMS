@@ -1158,8 +1158,8 @@ stays, with a ledger line.
 
 Run at every gate, from the repository root:
 
-- [ ] `git status --short` — **Expected:** clean (the ledger lives in the ignored
-  `.plan-workspace/`).
+- [ ] `git status --short` — **Expected:** clean (the ledger is tracked as
+  `.plan-workspace/2026-12-14-audit-fixes.md/progress.md` since 2026-12-18).
 - [ ] `npm run typecheck` — **Expected:** 0 errors.
 - [ ] `npm test` — **Expected:** backend and frontend all green; report the exact counts (at
   least the baseline plus the tests this plan adds).

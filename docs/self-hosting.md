@@ -134,7 +134,11 @@ Same result, no installer — for people who distrust scripts.
 - To update: replace `nomad-cms.worker.js` with the new release file, then
   `npx wrangler deploy`.
 - Re-running `setup.mjs` is optional and safe (it reuses namespaces and
-  rewrites the same config slots).
+  rewrites the same config slots; a same-name re-run skips the Worker-name
+  collision check, and an existing `SESSION_ENCRYPTION_KEY` is never
+  overwritten — rotating it would make every encrypted record unreadable;
+  to rotate deliberately: `npx wrangler secret delete SESSION_ENCRYPTION_KEY`,
+  then re-run).
 - All data lives in KV and survives updates. Rolling back = redeploying an
   older `nomad-cms.worker.js`.
 
@@ -220,8 +224,9 @@ Extra depth:
 - **Lockouts** — a client access that hits its wrong-attempt limit locks
   for a while and then works again; admins can also revoke and recreate
   accesses from the CMS.
-- **Rate limited on sign-in (`429`)** — ten sign-in starts per hour per IP
-  are allowed; the limit resets within the hour.
+- **Rate limited on sign-in (`429`)** — ten admin sign-in starts and twenty
+  client logins per hour per IP are allowed (the client-login count
+  includes wrong attempts); the limit resets within the hour.
 - **Wrangler output oddities** — the setup script pins
   `wrangler@4.124.0` for stable output parsing; if a future wrangler
   changes its output, the script falls back to asking you for the URL.

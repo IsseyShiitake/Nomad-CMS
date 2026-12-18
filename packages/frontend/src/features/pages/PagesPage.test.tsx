@@ -7,9 +7,16 @@
  * the page list.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listPages, listContents, getDeployLinks, getSession } from '@/api';
+import type { ReactNode } from 'react';
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+} from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listPages, listContents, getDeployLinks, getSession, ApiClientError } from '@/api';
 import { AuthProvider } from '@/services/auth';
 import { I18nProvider } from '@/i18n';
 import { ThemeProvider } from '@/services/theme';
@@ -75,6 +82,17 @@ function renderPage() {
 
 afterEach(() => {
   cleanup();
+});
+
+// Mock hygiene (review 2026-12-15, finding 6): every test seeds the api
+// mocks it needs, and nothing leaks from a previous test — the
+// empty-repository test used to inherit an earlier test's listContents
+// implementation and crashed when run alone.
+beforeEach(() => {
+  vi.mocked(getSession).mockReset();
+  vi.mocked(listPages).mockReset();
+  vi.mocked(listContents).mockReset();
+  vi.mocked(getDeployLinks).mockReset();
 });
 
 describe('PagesPage', () => {
@@ -169,5 +187,199 @@ describe('PagesPage', () => {
       list = document.querySelector('.pages-webpages__list');
       expect(list?.classList.contains('pages-webpages__list--multi')).toBe(true);
     });
+  });
+});
+
+const ROOT_CONTENTS = [
+  { path: 'assets', name: 'assets', type: 'dir' as const, size: 0, sha: null },
+  { path: 'blog', name: 'blog', type: 'dir' as const, size: 0, sha: null },
+  { path: 'style.css', name: 'style.css', type: 'file' as const, size: 700, sha: 'c' },
+];
+const ASSETS_CONTENTS = [
+  { path: 'assets/old.css', name: 'old.css', type: 'file' as const, size: 10, sha: 'a' },
+];
+
+describe('PagesPage stale loaders (audit 2026-12-14)', () => {
+  function seedRepoData() {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(listPages).mockResolvedValue(PAGES);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+  }
+
+  it('ignores a stale folder answer that arrives after the user navigated on', async () => {
+    seedRepoData();
+    let resolveAssets: (value: typeof ASSETS_CONTENTS) => void = () => {};
+    const assetsPending = new Promise<typeof ASSETS_CONTENTS>((resolve) => {
+      resolveAssets = resolve;
+    });
+    vi.mocked(listContents).mockImplementation(async (_owner, _repo, path: string) => {
+      if (path === 'assets') return assetsPending;
+      return ROOT_CONTENTS;
+    });
+
+    renderPage();
+    const assetsButton = await screen.findByRole('button', { name: 'assets' });
+    fireEvent.click(assetsButton);
+    // Navigate back to the root while the assets listing is still pending.
+    fireEvent.click(await screen.findByRole('button', { name: '↑ Parent directory' }));
+    await screen.findByText('style.css');
+
+    // The late assets answer must NOT replace the root listing.
+    resolveAssets(ASSETS_CONTENTS);
+    await waitFor(() => {
+      expect(screen.queryByText('old.css')).toBeNull();
+    });
+    expect(screen.getByText('style.css')).not.toBeNull();
+    expect(screen.getByText('/')).not.toBeNull();
+  });
+
+  it("clears the previous folder's files when the folder load fails", async () => {
+    seedRepoData();
+    vi.mocked(listContents).mockImplementation(async (_owner, _repo, path: string) => {
+      if (path === 'assets') throw new Error('listing failed');
+      return ROOT_CONTENTS;
+    });
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'assets' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Failed to list repository contents.')).not.toBeNull();
+    });
+    // The previous folder's files are gone, not stuck on screen.
+    expect(screen.queryByText('style.css')).toBeNull();
+  });
+
+  it('resets the page state when the route changes repository', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+    vi.mocked(listPages).mockImplementation(async (_owner, _repo) =>
+      _repo === 'site' ? PAGES : [{ path: 'other.html' }],
+    );
+    vi.mocked(listContents).mockImplementation(async (_owner, _repo) =>
+      _repo === 'site' ? ROOT_CONTENTS : [],
+    );
+
+    const providers = (element: ReactNode) => (
+      <I18nProvider>
+        <ThemeProvider>
+          <AuthProvider>{element}</AuthProvider>
+        </ThemeProvider>
+      </I18nProvider>
+    );
+    const router = createMemoryRouter(
+      [
+        { path: '/repositories/:owner/:repo', element: providers(<PagesPage />) },
+      ],
+      { initialEntries: ['/repositories/octocat/site'] },
+    );
+    render(<RouterProvider router={router} />);
+    fireEvent.change(await screen.findByLabelText('Search pages'), {
+      target: { value: 'style' },
+    });
+    await screen.findByText('style.css');
+
+    router.navigate('/repositories/octocat/other');
+    await waitFor(() => {
+      expect(screen.queryByText('style.css')).toBeNull();
+    });
+    // The stale repository's state is gone: path, search, and list all reset.
+    expect(screen.getByText('/')).not.toBeNull();
+    expect((screen.getByLabelText('Search pages') as HTMLInputElement).value).toBe('');
+    await waitFor(() => {
+      expect(screen.getByText('other.html')).not.toBeNull();
+    });
+  });
+
+  it('explains an empty repository instead of the generic load failure (audit 2026-12-14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+    vi.mocked(listContents).mockResolvedValue(ROOT_CONTENTS);
+    vi.mocked(listPages).mockRejectedValue(
+      new ApiClientError(409, 'repository_empty', 'The repository is empty.'),
+    );
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          'This repository is empty — add an index.html on GitHub first, then come back.',
+        ),
+      ).not.toBeNull();
+    });
+    expect(screen.queryByText('Failed to discover HTML files.')).toBeNull();
+  });
+});
+
+describe('PagesPage independent listing errors (review 2026-12-15, finding 6)', () => {
+  it('keeps the empty-repository guidance when the contents listing also fails', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+    vi.mocked(listPages).mockRejectedValue(
+      new ApiClientError(409, 'repository_empty', 'The repository is empty.'),
+    );
+    let rejectContents: (reason?: Error) => void = () => {};
+    vi.mocked(listContents).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectContents = reject;
+        }),
+    );
+
+    renderPage();
+
+    // The pages guidance lands first…
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          'This repository is empty — add an index.html on GitHub first, then come back.',
+        ),
+      ).not.toBeNull();
+    });
+    // …then the contents listing fails too: BOTH messages must stay
+    // visible — the contents failure may not overwrite the guidance.
+    rejectContents(new Error('contents failed'));
+    await waitFor(() => {
+      expect(screen.getByText('Failed to list repository contents.')).not.toBeNull();
+    });
+    expect(
+      screen.getByText(
+        'This repository is empty — add an index.html on GitHub first, then come back.',
+      ),
+    ).not.toBeNull();
+  });
+
+  it('keeps the contents failure when the pages listing also fails afterwards', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+    vi.mocked(listContents).mockRejectedValue(new Error('contents failed'));
+    let rejectPages: (reason?: Error) => void = () => {};
+    vi.mocked(listPages).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPages = reject;
+        }),
+    );
+
+    renderPage();
+
+    // The contents failure lands while the pages listing is still pending.
+    // Both loaders start only once the session has resolved, so wait for
+    // the pages call before rejecting it.
+    await waitFor(() => {
+      expect(listPages).toHaveBeenCalled();
+    });
+    rejectPages(new ApiClientError(409, 'repository_empty', 'The repository is empty.'));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          'This repository is empty — add an index.html on GitHub first, then come back.',
+        ),
+      ).not.toBeNull();
+    });
+    // …and BOTH messages are visible — the pages failure may not overwrite
+    // the contents failure either.
+    expect(screen.getByText('Failed to list repository contents.')).not.toBeNull();
   });
 });

@@ -6,16 +6,22 @@
  * nonexistent. It now shows a dedicated retry note instead of the empty
  * message.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useEffect } from 'react';
+import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createClient,
+  deleteClient,
   listClients,
   listRepositories,
   listReviewPullRequests,
   mergeReviewPullRequest,
   resetClientPassword,
+  revokeClient,
 } from '@/api';
-import { I18nProvider } from '@/i18n';
+import { I18nProvider, useI18n } from '@/i18n';
+import { ApiClientError } from '@/api/client';
 import { SettingsPage } from './SettingsPage';
 import type { ClientAccess, Repository, ReviewPullRequest } from '@cms/shared';
 
@@ -23,11 +29,14 @@ vi.mock('@/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api')>();
   return {
     ...actual,
+    createClient: vi.fn(),
+    deleteClient: vi.fn(),
     listClients: vi.fn(),
     listRepositories: vi.fn(),
     listReviewPullRequests: vi.fn(),
     mergeReviewPullRequest: vi.fn(),
     resetClientPassword: vi.fn(),
+    revokeClient: vi.fn(),
   };
 });
 
@@ -97,11 +106,14 @@ function renderPage() {
 
 afterEach(() => {
   cleanup();
+  vi.mocked(createClient).mockReset();
+  vi.mocked(deleteClient).mockReset();
   vi.mocked(listClients).mockReset();
   vi.mocked(listRepositories).mockReset();
   vi.mocked(listReviewPullRequests).mockReset();
   vi.mocked(mergeReviewPullRequest).mockReset();
   vi.mocked(resetClientPassword).mockReset();
+  vi.mocked(revokeClient).mockReset();
 });
 
 function happyMocks() {
@@ -230,5 +242,243 @@ describe('SettingsPage approve/reset in-flight guards (audit 2026-12-14)', () =>
       expect(screen.getByText('new-secret-123')).not.toBeNull();
     });
     expect(vi.mocked(resetClientPassword)).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** Switches the provider's locale on mount (localStorage is unavailable in tests). */
+function LocaleSetter({ locale, children }: { locale: 'en' | 'fr'; children: ReactNode }) {
+  const { setLocale } = useI18n();
+  useEffect(() => {
+    setLocale(locale);
+  }, [setLocale, locale]);
+  return <>{children}</>;
+}
+
+describe('SettingsPage access dates (audit 2026-12-14)', () => {
+  it('formats the access creation date per app locale, not the browser default', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    render(
+      <I18nProvider>
+        <LocaleSetter locale="fr">
+          <SettingsPage />
+        </LocaleSetter>
+      </I18nProvider>,
+    );
+
+    // ICU formats FR dates with narrow no-break spaces; testing-library's
+    // normalizer collapses those, so compare on the collapsed form.
+    const expected = new Date('2026-11-15T00:00:00Z')
+      .toLocaleDateString('fr-FR', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      })
+      .replace(/[\u202F\u00A0]/g, ' ');
+    await waitFor(() => {
+      expect(screen.getByText(expected)).not.toBeNull();
+    });
+  });
+});
+
+describe('SettingsPage revoked access rows (audit 2026-12-17, item 9)', () => {
+  it('hides the reset button and disables the language and approval controls on a revoked row', async () => {
+    happyMocks();
+    vi.mocked(listClients).mockResolvedValue([{ ...ACCESS, revoked: true }]);
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('Revoked')).not.toBeNull();
+    });
+    expect(screen.queryByRole('button', { name: 'Reset password' })).toBeNull();
+    const language = screen.getByRole('combobox', {
+      name: 'Language for ACME Corp',
+    }) as HTMLSelectElement;
+    expect(language.disabled).toBe(true);
+    const approval = screen.getByRole('checkbox', {
+      name: 'Require approval for ACME Corp',
+    }) as HTMLInputElement;
+    expect(approval.disabled).toBe(true);
+  });
+
+  it('shows the revoked copy when a mutation answers 409 revoked', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    // The list was loaded before the revocation landed — the row still looks
+    // active, and the server now refuses the mutation with 409 revoked.
+    vi.mocked(resetClientPassword).mockRejectedValue(
+      new ApiClientError(409, 'revoked', 'This access has been revoked'),
+    );
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Reset password' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('This access has been revoked, so the action was not applied.'),
+      ).not.toBeNull();
+    });
+  });
+});
+
+describe('SettingsPage delete/revoke in-flight guard (audit 2026-12-17, follow-up B)', () => {
+  it('a double-click on Delete calls deleteClient once and shows no error banner', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    // Gate the first delete so the second click lands while it is in flight.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(deleteClient).mockImplementation(async () => {
+      await gate;
+      return undefined;
+    });
+
+    renderPage();
+    // Open the delete confirmation dialog via the row's Delete button.
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Delete access' });
+    const confirm = within(dialog).getByRole('button', { name: 'Delete' });
+
+    // Double-click: the second click lands while the first DELETE is in flight.
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+
+    expect(vi.mocked(deleteClient)).toHaveBeenCalledTimes(1);
+
+    release();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    // No error banner — the second DELETE would have 404'd and shown one.
+    expect(screen.queryByText(/action failed|Action failed/i)).toBeNull();
+    expect(vi.mocked(deleteClient)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a double-click on Revoke calls revokeClient once', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(revokeClient).mockImplementation(async () => {
+      await gate;
+      return ACCESS;
+    });
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Revoke' }));
+    const dialog = await screen.findByRole('dialog');
+    const confirm = within(dialog).getByRole('button', { name: 'Revoke' });
+
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+
+    expect(vi.mocked(revokeClient)).toHaveBeenCalledTimes(1);
+    release();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    expect(vi.mocked(revokeClient)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a same-turn double-click on Delete calls deleteClient once (audit 2026-12-18, checkpoint 2c)', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(deleteClient).mockImplementation(async () => {
+      await gate;
+      return undefined;
+    });
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Delete access' });
+    const confirm = within(dialog).getByRole('button', {
+      name: 'Delete',
+    }) as HTMLButtonElement;
+
+    // Two native clicks inside ONE act: React has not re-rendered between
+    // them, so the state-only guard reads isConfirming === false for both.
+    // (Two fireEvent.click calls flush state each time and pass today.)
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
+
+    expect(vi.mocked(deleteClient)).toHaveBeenCalledTimes(1);
+
+    release();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    expect(vi.mocked(deleteClient)).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SettingsPage create-access repository filter (audit 2026-12-17, follow-up C)', () => {
+  it('excludes vercel/* repositories from the create-access dropdown and default selection', async () => {
+    const vercelRepo: Repository = {
+      ...REPO,
+      id: 2,
+      name: 'my-project',
+      owner: 'vercel',
+      fullName: 'vercel/my-project',
+    };
+    vi.mocked(listClients).mockResolvedValue([]);
+    vi.mocked(listRepositories).mockResolvedValue([vercelRepo, REPO]);
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+
+    renderPage();
+
+    // Wait for the form to render — the repo select is the combobox.
+    const select = (await screen.findByRole('combobox')) as HTMLSelectElement;
+
+    // The dropdown must not contain the vercel repo.
+    const options = Array.from(select.options).map((o) => o.value);
+    expect(options).not.toContain('vercel/my-project');
+    expect(options).toContain('octocat/site');
+
+    // The default selection must be the first SELECTABLE repo (octocat/site),
+    // not repos[0] (which is vercel/my-project).
+    expect(select.value).toBe('octocat/site');
+  });
+
+  it('creating access never posts repoOwner: vercel', async () => {
+    const vercelRepo: Repository = {
+      ...REPO,
+      id: 2,
+      name: 'my-project',
+      owner: 'vercel',
+      fullName: 'vercel/my-project',
+    };
+    vi.mocked(listClients).mockResolvedValue([]);
+    vi.mocked(listRepositories).mockResolvedValue([vercelRepo, REPO]);
+    vi.mocked(listReviewPullRequests).mockResolvedValue([]);
+    vi.mocked(createClient).mockResolvedValue({
+      access: { ...ACCESS, clientId: 'new-client' },
+      password: 'secret',
+    });
+
+    renderPage();
+
+    // Fill in the label and submit.
+    const labelInput = await screen.findByLabelText('Client name');
+    fireEvent.change(labelInput, { target: { value: 'Test Client' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create access' }));
+
+    await waitFor(() => {
+      expect(vi.mocked(createClient)).toHaveBeenCalledTimes(1);
+    });
+    const call = vi.mocked(createClient).mock.calls[0]![0];
+    expect(call.repoOwner).not.toBe('vercel');
+    expect(call.repoOwner).toBe('octocat');
   });
 });

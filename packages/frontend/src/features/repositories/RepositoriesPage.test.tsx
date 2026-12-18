@@ -5,7 +5,7 @@
  * having no HTML files (hasHtml === false) never render as tiles, while
  * unknown (null/omitted) repositories stay listed.
  */
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listDeployProjects, listRepositories, getSession } from '@/api';
@@ -101,5 +101,40 @@ describe('RepositoriesPage', () => {
       ]);
     });
     expect(screen.queryByText('docs-only')).toBeNull();
+  });
+
+  it('clears a stale error banner when a refresh succeeds (audit 2026-12-14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(listDeployProjects).mockResolvedValue([]);
+    vi.mocked(listRepositories).mockRejectedValueOnce(new Error('network down'));
+
+    const { container } = renderPage();
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load repositories. Please try again.')).not.toBeNull();
+    });
+
+    vi.mocked(listRepositories).mockResolvedValue([makeRepo({ name: 'site' })]);
+    const refresh = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Refresh',
+    );
+    expect(refresh).not.toBeNull();
+    fireEvent.click(refresh!);
+
+    await waitFor(() => {
+      expect(screen.queryByText('Failed to load repositories. Please try again.')).toBeNull();
+    });
+  });
+
+  it('says "1 repository" (singular) for a single repository (audit 2026-12-14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(listDeployProjects).mockResolvedValue([]);
+    vi.mocked(listRepositories).mockResolvedValue([makeRepo({ name: 'site' })]);
+
+    renderPage();
+
+    await waitFor(() => {
+      expect(screen.getByText('1 repository')).not.toBeNull();
+    });
+    expect(screen.queryByText('1 repositories')).toBeNull();
   });
 });

@@ -25,6 +25,11 @@
  *      `wrangler secret put GITHUB_CLIENT_SECRET` — the secret is never
  *      echoed, never written to any file, and never passed as a process
  *      argument (which would leak through process listings);
+ *   6b. checks the Worker's secret NAMES (values never leave wrangler):
+ *      an existing SESSION_ENCRYPTION_KEY is KEPT — never overwritten,
+ *      because rotating it makes every record encrypted under the old
+ *      key undecryptable — and a missing one is generated and piped to
+ *      `wrangler secret put` exactly like the client secret;
  *   7. writes OPERATOR_LOGIN and the three redirect URIs, redeploys,
  *      checks /api/health, and prints the finished CMS URL.
  *
@@ -42,6 +47,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -219,8 +225,15 @@ async function main() {
     return line.trim();
   };
 
-  // 1 — identity of the deployment and its operator.
-  const workerName = await ask(
+  // 1 — identity of the deployment and its operator. The folder's previous
+  // name (on a re-run) is captured BEFORE it is overwritten: a same-name
+  // re-run is the operator updating their own instance and skips the
+  // collision check below. The read is multiline (the `name =` line is
+  // not the file's first line — a non-multiline regex could only ever
+  // read '') and CRLF-tolerant, so a Windows-edited toml still counts as
+  // a re-run (review 2026-12-15, finding 3).
+  const previousName = /^name = "(.*)"\r?$/m.exec(readFileSync(tomlPath, 'utf8'))?.[1] ?? '';
+  let workerName = await ask(
     'Worker name (lowercase letters, digits, dashes — must not match an existing Worker on your account) [nomad-cms]: ',
     isValidWorkerName,
     'nomad-cms',
@@ -249,6 +262,24 @@ async function main() {
     log('setup: a browser will open to log you into Cloudflare…');
     const login = wrangler(['login'], { interactive: true });
     if (login.status !== 0) fail('wrangler login did not complete.');
+  }
+
+  // 2b — refuse to overwrite an existing Worker (audit 2026-12-14): the
+  // deploys below replace a colliding Worker's code before any credential
+  // is entered. `deployments list --name` exits non-zero when nothing is
+  // deployed under the name — non-zero means the name is free. A re-run of
+  // THIS folder (the toml already carried the same name) is the operator
+  // updating their own instance and skips the check; the template's
+  // placeholder is never treated as a re-run.
+  const isRerun = workerName === previousName && previousName !== 'your-worker-name';
+  if (!isRerun) {
+    while (wrangler(['deployments', 'list', '--name', workerName]).status === 0) {
+      log(`setup: a Worker named "${workerName}" already exists on your account — pick a different name.`);
+      workerName = await ask('A different Worker name: ', isValidWorkerName);
+      writeToml(
+        replaceSlot(readFileSync(tomlPath, 'utf8'), /^name = ".*"$/m, `name = "${workerName}"`),
+      );
+    }
   }
 
   // 3 — KV namespaces (create, or reuse on re-runs).
@@ -352,6 +383,61 @@ async function main() {
   // Scrub our only in-memory copy immediately after the pipe consumed it.
   if (secretPut.status !== 0) {
     fail('wrangler secret put failed — the secret was NOT stored anywhere by me; re-run and try again.');
+  }
+
+  // 6b — the session encryption key (D2): generated here, piped straight
+  // to wrangler exactly like the client secret — never written to disk
+  // and never passed as an argument. Without it the Worker self-provisions
+  // a key into the same KV namespace, which protects the data at rest but
+  // not against someone who can read that namespace.
+  // NEVER OVERWRITE (review 2026-12-15, finding 4): the key encrypts
+  // session records, platform connection tokens and client GitHub tokens
+  // — a re-run that replaced it would make every existing record
+  // undecryptable. After the probe deploy the Worker's secret NAMES are
+  // listed (names only; values never leave wrangler). An existing key is
+  // kept, with one line telling the operator how to rotate deliberately.
+  // An unreadable listing is FAIL-CLOSED: without it the run cannot prove
+  // the key is absent, and guessing "absent" could silently destroy data.
+  log('\nsetup: checking the session encryption key…');
+  const secretList = wrangler(['secret', 'list']);
+  let listedSecretNames = null;
+  if (secretList.status === 0) {
+    // Tolerant parse: real wrangler prints a JSON array of {name, type}
+    // objects (shape not verifiable offline — plain strings are accepted
+    // too), possibly with surrounding output; extract the outermost array.
+    const start = secretList.stdout.indexOf('[');
+    const end = secretList.stdout.lastIndexOf(']');
+    if (start >= 0 && end > start) {
+      try {
+        const parsed = JSON.parse(secretList.stdout.slice(start, end + 1));
+        if (Array.isArray(parsed)) {
+          listedSecretNames = parsed.map((entry) =>
+            typeof entry === 'string' ? entry : entry?.name ?? '',
+          );
+        }
+      } catch {
+        listedSecretNames = null;
+      }
+    }
+  }
+  if (listedSecretNames === null) {
+    fail(
+      'could not read your Worker\u2019s secret list (npx wrangler secret list) — refusing to risk overwriting an existing SESSION_ENCRYPTION_KEY. Run npx wrangler secret list yourself; if SESSION_ENCRYPTION_KEY is listed and you really mean to rotate it, run npx wrangler secret delete SESSION_ENCRYPTION_KEY first, then re-run me (every record encrypted under the old key becomes unreadable).',
+    );
+  }
+  if (listedSecretNames.includes('SESSION_ENCRYPTION_KEY')) {
+    log(
+      'setup: SESSION_ENCRYPTION_KEY already set — keeping it (a new key would make existing encrypted records unreadable). To rotate deliberately: npx wrangler secret delete SESSION_ENCRYPTION_KEY, then re-run me.',
+    );
+  } else {
+    log('setup: generating and binding the session encryption key…');
+    const encryptionKey = randomBytes(32).toString('base64');
+    const keyPut = wrangler(['secret', 'put', 'SESSION_ENCRYPTION_KEY'], {
+      input: `${encryptionKey}\n`,
+    });
+    if (keyPut.status !== 0) {
+      fail('wrangler secret put failed — the key was NOT stored anywhere by me; re-run and try again.');
+    }
   }
 
   // 7 — the real deploy, then a live health check.

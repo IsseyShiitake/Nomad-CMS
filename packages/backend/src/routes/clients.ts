@@ -35,6 +35,21 @@ import type { RouteContext } from './index';
 /** Maximum client label length. */
 const MAX_LABEL_LENGTH = 60;
 
+/**
+ * Maps a failed `store.update` to its response (audit 2026-12-17, item 9).
+ * update returns null both when the record is missing and when the revoke
+ * guard blocks the write — a revoked access that still has its record
+ * answers 409 revoked (its own code, so the Settings UI can say so),
+ * while a deleted access stays 404 not_found.
+ */
+async function updateFailure(store: ClientStore, clientId: string): Promise<Response> {
+  const record = await store.get(clientId);
+  if (record?.revoked) {
+    return jsonError('revoked', 'This access has been revoked', 409);
+  }
+  return jsonError('not_found', 'Client access not found', 404);
+}
+
 /** Resolves the session and enforces the admin-only guard. */
 async function requireAdmin(
   request: Request,
@@ -173,15 +188,23 @@ export const clientsRoutes = {
     if (segments.length === 2 && segments[1] === 'reset-password' && request.method === 'POST') {
       const record = await store.get(clientId);
       if (!record) return jsonError('not_found', 'Client access not found', 404);
+      // Audit 2026-12-17, item 9: never mint a password for a revoked
+      // access, and never write its guard.
+      if (record.revoked) return updateFailure(store, clientId);
 
       const password = generatePassword();
       const salt = generateSalt();
-      await store.update(clientId, {
+      const updated = await store.update(clientId, {
         passwordHash: await hashPassword(password, salt),
         salt,
         failedAttempts: 0,
         lockedUntil: null,
       });
+      if (!updated) {
+        // Revoked (or deleted) between the read and the write: never hand
+        // back a password that was not stored, never setGuard on it.
+        return updateFailure(store, clientId);
+      }
       // Durable half of the reset (D3): every session issued BEFORE this
       // moment is invalid from now on — a password reset must actually
       // sign existing sessions out.
@@ -209,7 +232,7 @@ export const clientsRoutes = {
       }
 
       const updated = await store.update(clientId, { language });
-      if (!updated) return jsonError('not_found', 'Client access not found', 404);
+      if (!updated) return updateFailure(store, clientId);
       return json(store.toAccess(updated));
     }
 
@@ -230,7 +253,7 @@ export const clientsRoutes = {
       const updated = await store.update(clientId, {
         requireApproval: body.requireApproval,
       });
-      if (!updated) return jsonError('not_found', 'Client access not found', 404);
+      if (!updated) return updateFailure(store, clientId);
       return json(store.toAccess(updated));
     }
 

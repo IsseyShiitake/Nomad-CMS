@@ -62,13 +62,12 @@ npx wrangler secret put GITHUB_CLIENT_SECRET
 npx wrangler secret put SESSION_ENCRYPTION_KEY
 ```
 
-`GITHUB_CLIENT_SECRET` is required. `SESSION_ENCRYPTION_KEY` is strongly
-recommended but technically optional — when absent, the Worker
-self-provisions a key into KV on first boot (the key then lives in the
-same namespace as the data it encrypts; acceptable for a single-tenant
-Worker whose only KV reader is the Worker itself). It is the AES-256 key
-(base64 or hex of 32 bytes) used to encrypt GitHub tokens and platform
-credentials at rest in KV; generate one with:
+`GITHUB_CLIENT_SECRET` is required. `SESSION_ENCRYPTION_KEY` is set by the
+release installer for new instances, or by hand; it is technically optional —
+without it the Worker generates one and stores it in the same namespace,
+which gives no protection against someone who can read that namespace. It is
+the AES-256 key (base64 or hex of 32 bytes) used to encrypt GitHub tokens and
+platform credentials at rest in KV; generate one with:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"

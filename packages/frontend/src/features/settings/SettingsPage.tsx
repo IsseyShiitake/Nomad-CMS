@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import type { ClientAccess, Repository, ReviewPullRequest } from '@cms/shared';
 import {
@@ -14,7 +14,7 @@ import {
   setClientApproval,
   updateClientLanguage,
 } from '@/api';
-import { useAuth } from '@/services/auth';
+import { useAuth, useGithubLogin } from '@/services/auth';
 import { ApiClientError } from '@/api/client';
 import { useI18n, fmt, type Locale } from '@/i18n';
 import './Settings.css';
@@ -43,6 +43,7 @@ type PendingAction =
 export function SettingsPage() {
   const { m, locale } = useI18n();
   const { isLoading: authLoading, isAuthenticated, isAdmin, isClient, login } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
   const [accesses, setAccesses] = useState<ClientAccess[]>([]);
   const [repositories, setRepositories] = useState<Repository[]>([]);
   // Open review pull requests (client changes awaiting approval).
@@ -72,6 +73,14 @@ export function SettingsPage() {
   // reset at a time.
   const [isApproving, setIsApproving] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
+  // In-flight guard for the confirm dialog's revoke/delete (audit
+  // 2026-12-17, follow-up B; hardened in checkpoint 2c): the state disables
+  // the confirm button, but the ref is the synchronous re-entrancy guard —
+  // two clicks in the same event-loop turn both read the stale state before
+  // the disabled attribute renders. A double-click must never fire two
+  // DELETEs — the second would 404 and show a false failure banner.
+  const [isConfirming, setIsConfirming] = useState(false);
+  const confirmInFlight = useRef(false);
 
   const load = useCallback(async () => {
     if (!isAdmin) {
@@ -90,7 +99,17 @@ export function SettingsPage() {
       setRepositories(repos);
       setReviews(pulls ?? []);
       setReviewsFailed(pulls === null);
-      setRepoValue((current) => current || (repos.length > 0 ? `${repos[0]!.owner}/${repos[0]!.name}` : current));
+      // Default to the first SELECTABLE repository (audit 2026-12-17,
+      // follow-up C): the create-access dropdown excludes vercel/* repos
+      // (the backend always rejects them with 400), so repos[0] must not
+      // be the default when it is a vercel repo.
+      setRepoValue((current) => {
+        if (current) return current;
+        const firstSelectable = repos.find(
+          (repo) => repo.hasHtml !== false && repo.owner !== 'vercel',
+        );
+        return firstSelectable ? `${firstSelectable.owner}/${firstSelectable.name}` : current;
+      });
     } catch {
       setError(m.settings.loadFailed);
     } finally {
@@ -136,10 +155,14 @@ export function SettingsPage() {
           a.clientId === updated.clientId ? { ...a, language: updated.language ?? language } : a,
         ),
       );
-    } catch {
+    } catch (error) {
       // Reload first (load() clears the banner), then surface the failure.
       await load();
-      setError(m.settings.actionFailed);
+      setError(
+        error instanceof ApiClientError && error.code === 'revoked'
+          ? m.settings.revokedActionFailed
+          : m.settings.actionFailed,
+      );
     }
   };
 
@@ -151,8 +174,12 @@ export function SettingsPage() {
       const { password } = await resetClientPassword(access.clientId);
       setCredentials({ clientId: access.clientId, password });
       await load();
-    } catch {
-      setError(m.settings.resetFailed);
+    } catch (error) {
+      setError(
+        error instanceof ApiClientError && error.code === 'revoked'
+          ? m.settings.revokedActionFailed
+          : m.settings.resetFailed,
+      );
     } finally {
       setResettingId(null);
     }
@@ -171,9 +198,13 @@ export function SettingsPage() {
           a.clientId === updated.clientId ? { ...a, requireApproval: updated.requireApproval } : a,
         ),
       );
-    } catch {
+    } catch (error) {
       await load();
-      setError(m.settings.actionFailed);
+      setError(
+        error instanceof ApiClientError && error.code === 'revoked'
+          ? m.settings.revokedActionFailed
+          : m.settings.actionFailed,
+      );
     }
   };
 
@@ -222,9 +253,17 @@ export function SettingsPage() {
   const handleConfirm = async () => {
     if (!pending) return;
     if (pending.kind === 'reject') {
+      // Already guarded by handleReject's isApproving — do not guard twice.
       await handleReject(pending.pull);
       return;
     }
+    // Re-entrancy guard (audit 2026-12-17, follow-up B; ref added in
+    // checkpoint 2c): check and set synchronously so a same-turn second click
+    // cannot slip past the stale state. The state only drives the button's
+    // disabled attribute.
+    if (confirmInFlight.current) return;
+    confirmInFlight.current = true;
+    setIsConfirming(true);
     setError(null);
     try {
       if (pending.kind === 'revoke') {
@@ -236,6 +275,8 @@ export function SettingsPage() {
     } catch {
       setError(m.settings.actionFailed);
     } finally {
+      confirmInFlight.current = false;
+      setIsConfirming(false);
       setPending(null);
     }
   };
@@ -256,9 +297,14 @@ export function SettingsPage() {
       <section className="auth-card">
         <h2>{m.auth.signInToStartTitle}</h2>
         <p>{m.auth.signInToStartBody}</p>
-        <button type="button" className="btn btn--primary" onClick={login}>
+        <button type="button" className="btn btn--primary" onClick={handleLogin}>
           {m.header.signInGithub}
         </button>
+        {loginError && (
+          <p className="auth-card__error" role="alert">
+            {loginError}
+          </p>
+        )}
         <Link className="auth-card__client-link" to="/login">
           {m.auth.clientLink}
         </Link>
@@ -371,7 +417,11 @@ export function SettingsPage() {
                 <span>{m.settings.repoField}</span>
                 <select value={repoValue} onChange={(event) => setRepoValue(event.target.value)}>
                   {repositories
-                    .filter((repo) => repo.hasHtml !== false)
+                    // Audit 2026-12-17, follow-up C: exclude vercel/* repos —
+                    // the backend always rejects them with 400 (the virtual
+                    // vercel/<project> namespace is admin-only). The frontend
+                    // cannot import the backend's VERCEL_OWNER constant.
+                    .filter((repo) => repo.hasHtml !== false && repo.owner !== 'vercel')
                     .map((repo) => (
                       <option key={repo.fullName} value={`${repo.owner}/${repo.name}`}>
                         {repo.fullName}
@@ -449,6 +499,7 @@ export function SettingsPage() {
                             className="settings-language__select"
                             value={access.language ?? ''}
                             aria-label={fmt(m.settings.languageAria, { label: access.label })}
+                            disabled={access.revoked}
                             onChange={(event) => {
                               const value = event.target.value;
                               if (value === 'en' || value === 'fr') {
@@ -469,6 +520,7 @@ export function SettingsPage() {
                               type="checkbox"
                               checked={access.requireApproval === true}
                               aria-label={fmt(m.settings.reviewToggleAria, { label: access.label })}
+                              disabled={access.revoked}
                               onChange={(event) =>
                                 void handleToggleApproval(access, event.target.checked)
                               }
@@ -478,7 +530,12 @@ export function SettingsPage() {
                             </span>
                           </label>
                         </td>
-                        <td>{new Date(access.createdAt).toLocaleDateString()}</td>
+                        <td>
+                          {new Date(access.createdAt).toLocaleDateString(
+                            locale === 'fr' ? 'fr-FR' : 'en-GB',
+                            { year: 'numeric', month: 'short', day: 'numeric' },
+                          )}
+                        </td>
                         <td>
                           <span
                             className={`settings-status${access.revoked ? ' settings-status--revoked' : ' settings-status--active'}`}
@@ -487,14 +544,16 @@ export function SettingsPage() {
                           </span>
                         </td>
                         <td className="settings-table__actions">
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => void handleResetPassword(access)}
-                            disabled={resettingId !== null}
-                          >
-                            {m.settings.resetPassword}
-                          </button>
+                          {!access.revoked && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => void handleResetPassword(access)}
+                              disabled={resettingId !== null}
+                            >
+                              {m.settings.resetPassword}
+                            </button>
+                          )}
                           {!access.revoked && (
                             <button
                               type="button"
@@ -579,6 +638,12 @@ export function SettingsPage() {
             : pending?.kind === 'reject'
               ? m.settings.reviewReject
               : m.settings.revoke
+        }
+        // Follow-up B: disable the confirm button while the destructive
+        // request is in flight. Reject rides handleReject's isApproving
+        // guard; revoke/delete ride the new isConfirming guard.
+        confirmDisabled={
+          pending?.kind === 'reject' ? isApproving : isConfirming
         }
         onConfirm={() => void handleConfirm()}
         onCancel={() => setPending(null)}

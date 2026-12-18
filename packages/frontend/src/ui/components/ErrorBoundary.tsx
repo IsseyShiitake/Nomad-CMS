@@ -1,8 +1,14 @@
 import { Component } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
+import { useI18n } from '@/i18n';
+import type { Messages } from '@/i18n';
 
 interface Props {
   children: ReactNode;
+  /** Localized copy (errorBoundary section). When absent the boundary
+   * renders English — it sits OUTSIDE I18nProvider and only covers
+   * provider-level crashes. */
+  messages?: Messages;
 }
 
 interface State {
@@ -30,20 +36,31 @@ export class ErrorBoundary extends Component<Props, State> {
 
   render() {
     if (this.state.error) {
+      const copy = this.props.messages?.errorBoundary;
       return (
         <div className="error-boundary" role="alert">
-          <h2>Something went wrong</h2>
+          <h2>{copy?.title ?? 'Something went wrong'}</h2>
           <p>{this.state.error.message}</p>
           <button
             type="button"
             className="btn btn--primary"
             onClick={() => this.setState({ error: null })}
           >
-            Try again
+            {copy?.retry ?? 'Try again'}
           </button>
         </div>
       );
     }
     return this.props.children;
   }
+}
+
+/**
+ * Translated boundary for use INSIDE I18nProvider (audit 2026-12-14): a
+ * route-level crash renders localized copy. The untranslated boundary
+ * above it in main.tsx still covers crashes of the providers themselves.
+ */
+export function LocalizedErrorBoundary({ children }: { children: ReactNode }) {
+  const { m } = useI18n();
+  return <ErrorBoundary messages={m}>{children}</ErrorBoundary>;
 }

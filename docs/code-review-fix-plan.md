@@ -3,6 +3,14 @@
 Date: 2026-09-25 · Status: **IMPLEMENTED 2026-09-26** (all P0–P3 items + safe P4s;
 P4-3/P4-5/P4-6 and the KV RMW races remain intentionally open — see log.md
 2026-09-26 for the follow-up review rounds that ran after this plan landed)
+
+> **Status note (2026-12-15):** two of the open items below have since moved.
+> The KV read-modify-write races on client records are fixed by the durable
+> two-key guard (`client-guard:` / `client-sessions:`, plan decision D3,
+> audit 2026-12-14). The photo upload size pre-check (item 2) was replaced by
+> save-time browser shrinking (D9): oversize photos are queued and shrunk at
+> save — only GIFs over the cap are refused at pick time.
+
 Sources: two independent full-code reviews (this session + a second reviewer),
 cross-verified against source line-by-line. Every item below was confirmed in
 code before being listed; no item rests on a doc claim alone.

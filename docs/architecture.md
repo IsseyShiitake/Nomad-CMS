@@ -86,8 +86,9 @@ rejected or already-merged commits never resurface. Approving reuses the
 publish pipeline (`services/deploy/publish.ts`) so platform-connected sites
 deploy exactly as they do after an admin's direct save. The site's own CSS
 stays the design authority everywhere: inserted elements adopt the classes
-and image sizing of their same-tag siblings rather than receiving CMS
-styles.
+of their same-tag siblings rather than receiving CMS styles, and an inserted
+image adopts their `loading`/`decoding` hints — not their `width`/`height`,
+which described the old photo.
 
 ## Frontend module responsibilities
 
@@ -107,7 +108,7 @@ styles.
 | Module | Responsibility |
 | --- | --- |
 | `index.ts` | Worker entry point; routes `/api/*` |
-| `routes/` | API route modules: auth, repositories, clients, deploy, preview |
+| `routes/` | API route modules: auth, repositories, clients, deploy, review, vercelDirect, preview |
 | `services/auth/` | OAuth code exchange + KV-backed session manager |
 | `services/github/` | GitHub REST API client with optimistic concurrency |
 | `services/deploy/` | Cloudflare Pages & Vercel clients, encrypted connection store, Vercel direct-storage adapter |

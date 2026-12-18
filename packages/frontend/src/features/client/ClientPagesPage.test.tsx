@@ -135,4 +135,19 @@ describe('ClientPagesPage', () => {
       expect(screen.getByText('Failed to discover HTML files.')).not.toBeNull();
     });
   });
+
+  it('hides the "Your pages are loading" hint once loading finished (audit 2026-12-14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(CLIENT_SESSION);
+    vi.mocked(listPages).mockResolvedValue(PAGES);
+
+    renderPage();
+
+    // The hint is honest while the load runs, then it must go — the old
+    // version rendered "your pages are loading" forever.
+    await screen.findByText(/Your pages are loading/);
+    await waitFor(() => {
+      expect(screen.queryByText(/Your pages are loading/)).toBeNull();
+    });
+    expect(screen.queryByText(/pick one to edit/i)).toBeNull();
+  });
 });

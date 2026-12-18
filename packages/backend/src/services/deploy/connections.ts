@@ -145,10 +145,15 @@ export class ConnectionStore {
   }
 
   /** Deletes a connection — the status key dies with the credential, so
-   * a reconnect never inherits the old token-invalid flag. */
+   * a reconnect never inherits the old token-invalid flag.
+   *
+   * Existence is checked on the RAW credential key (as touch() does),
+   * never through get() (audit 2026-12-17, item 12c): get() decrypts and
+   * fails closed to null on corrupt ciphertext, which the old delete()
+   * read as "no connection" — an undecryptable record could never be
+   * removed through the API. */
   async delete(owner: string, platform: DeployPlatform): Promise<boolean> {
-    const existing = await this.get(owner, platform);
-    if (!existing) return false;
+    if (!(await this.kv.get(this.key(owner, platform)))) return false;
     await this.kv.delete(this.key(owner, platform));
     await this.kv.delete(this.statusKey(owner, platform));
     return true;

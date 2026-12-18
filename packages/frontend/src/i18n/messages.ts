@@ -57,13 +57,12 @@ export interface Messages {
     submitting: string;
     invalid: string;
     serverUnreachable: string;
+    rateLimited: string;
     revoked: string;
     clientTitle: string;
     developerTitle: string;
     clientTagline: string;
-    clientPoints: string[];
     developerTagline: string;
-    developerPoints: string[];
     developerIntro: string;
     platformLoginsLabel: string;
     continueWith: string;
@@ -73,6 +72,7 @@ export interface Messages {
   repositories: {
     title: string;
     count: string;
+    countOne: string;
     searchPlaceholder: string;
     searchAria: string;
     filterAria: string;
@@ -94,6 +94,7 @@ export interface Messages {
     searchAria: string;
     loadFailed: string;
     contentsFailed: string;
+    emptyRepository: string;
     empty: string;
     noMatch: string;
     repoContents: string;
@@ -121,6 +122,7 @@ export interface Messages {
     placeholderImageBlocked: string;
     placeholderTextBlocked: string;
     imageSrcMissing: string;
+    imagesMissing: string;
     containsFormatting: string;
     markupWarning: string;
     elementNotFound: string;
@@ -146,6 +148,7 @@ export interface Messages {
     tagP: string;
     tagImg: string;
     imageSrc: string;
+    imageAlt: string;
     uploadImage: string;
     browseFile: string;
     noFileSelected: string;
@@ -153,6 +156,8 @@ export interface Messages {
     imageTypeRejected: string;
     imageShrunk: string;
     imageUnreadable: string;
+    editAltOnlyImages: string;
+    altValueRequired: string;
     textPlaceholder: string;
     deleteTitle: string;
     deleteMessage: string;
@@ -229,6 +234,7 @@ export interface Messages {
     createFailed: string;
     resetFailed: string;
     actionFailed: string;
+    revokedActionFailed: string;
     adminOnly: string;
   };
   deploy: {
@@ -280,7 +286,8 @@ export interface Messages {
     steps: HelpStep[];
     glossary: GlossaryEntry[];
   };
-  notFound: { title: string; body: string };
+  notFound: { title: string; body: string; action: string };
+  errorBoundary: { title: string; retry: string };
   oauth: {
     failedTitle: string;
     cancelled: string;
@@ -351,21 +358,12 @@ export const en: Messages = {
     submitting: 'Signing in…',
     invalid: 'Invalid access ID or password.',
     serverUnreachable: 'Cannot reach the server — check that the backend is running, then try again.',
+    rateLimited: 'Too many sign-in attempts. Wait a moment, then try again.',
     revoked: 'This access has been revoked. Contact your administrator.',
     clientTitle: 'Client',
     developerTitle: 'Developer',
     clientTagline: 'Edit your website content',
     developerTagline: 'Manage your repositories & client access',
-    clientPoints: [
-      'Edit the text and images on your pages',
-      'See every change in a live preview',
-      'Saves can be held for review before going live',
-    ],
-    developerPoints: [
-      'Browse and edit every repository',
-      'Manage client access and approvals',
-      'Publish to Cloudflare Pages or Vercel',
-    ],
     developerIntro: 'Sign in with your GitHub account to manage your repositories.',
     platformLoginsLabel: 'Or connect a hosting platform',
     continueWith: 'Continue with {name}',
@@ -375,6 +373,7 @@ export const en: Messages = {
   repositories: {
     title: 'Repositories',
     count: '{count} repositories',
+    countOne: '1 repository',
     searchPlaceholder: 'Search repositories…',
     searchAria: 'Search repositories',
     filterAria: 'Filter repositories',
@@ -396,6 +395,7 @@ export const en: Messages = {
     searchAria: 'Search pages',
     loadFailed: 'Failed to discover HTML files.',
     contentsFailed: 'Failed to list repository contents.',
+    emptyRepository: 'This repository is empty — add an index.html on GitHub first, then come back.',
     empty: 'No HTML files found.',
     noMatch: 'No pages match your search.',
     repoContents: 'Repository contents',
@@ -428,6 +428,8 @@ export const en: Messages = {
       'A heading or paragraph still contains its starter text ("New p") — edit or delete it, then save again.',
     imageSrcMissing:
       'An image has no source — upload a file or pick an existing image, or delete the image, then save again.',
+    imagesMissing:
+      'A photo you uploaded is missing from the review branch (the earlier change was rejected). Reload the page, or remove the photo and save again.',
     containsFormatting: 'Contains a link or formatting',
     markupWarning:
       'This block contains a link or formatting. Saving your edit replaces it with plain text.',
@@ -456,6 +458,7 @@ export const en: Messages = {
     tagP: 'Paragraph',
     tagImg: 'Image',
     imageSrc: 'Image src',
+    imageAlt: 'Alternative text (accessibility)',
     uploadImage: 'Upload image',
     browseFile: 'Browse…',
     noFileSelected: 'No file selected',
@@ -463,6 +466,8 @@ export const en: Messages = {
     imageTypeRejected: 'Images must be png, jpg, jpeg, gif, webp, or avif files.',
     imageShrunk: 'Photo shrunk from {from} to {to}.',
     imageUnreadable: 'This photo could not be read as an image. Try a JPG or PNG export.',
+    editAltOnlyImages: 'Alternative text is only available for images.',
+    altValueRequired: 'The alternative text value is required.',
     textPlaceholder: '{tag} text',
     deleteTitle: 'Delete element',
     deleteMessage:
@@ -546,6 +551,7 @@ export const en: Messages = {
     createFailed: 'Failed to create the access.',
     resetFailed: 'Failed to reset the password.',
     actionFailed: 'The action failed. Please try again.',
+    revokedActionFailed: 'This access has been revoked, so the action was not applied.',
     adminOnly: 'Only administrators can manage client access.',
   },
   deploy: {
@@ -645,6 +651,11 @@ export const en: Messages = {
   notFound: {
     title: 'Page not found',
     body: 'The page you are looking for does not exist.',
+    action: 'Back to the home page',
+  },
+  errorBoundary: {
+    title: 'Something went wrong',
+    retry: 'Try again',
   },
   oauth: {
     failedTitle: 'Sign in failed',
@@ -717,21 +728,12 @@ export const fr: Messages = {
     submitting: 'Connexion…',
     invalid: 'Identifiant ou mot de passe invalide.',
     serverUnreachable: 'Serveur injoignable — vérifiez que le backend est démarré, puis réessayez.',
+    rateLimited: 'Trop de tentatives de connexion. Attendez un instant, puis réessayez.',
     revoked: 'Cet accès a été révoqué. Contactez votre administrateur.',
     clientTitle: 'Client',
     developerTitle: 'Développeur',
     clientTagline: 'Modifiez le contenu de votre site',
     developerTagline: 'Gérez vos dépôts et les accès clients',
-    clientPoints: [
-      'Modifiez le texte et les images de vos pages',
-      'Visualisez chaque changement en aperçu direct',
-      'Les envois peuvent être relus avant la mise en ligne',
-    ],
-    developerPoints: [
-      'Parcourez et modifiez tous vos dépôts',
-      'Gérez les accès clients et les validations',
-      'Publiez sur Cloudflare Pages ou Vercel',
-    ],
     developerIntro: 'Connectez-vous avec votre compte GitHub pour gérer vos dépôts.',
     platformLoginsLabel: 'Ou connecter une plateforme d’hébergement',
     continueWith: 'Continuer avec {name}',
@@ -741,6 +743,7 @@ export const fr: Messages = {
   repositories: {
     title: 'Dépôts',
     count: '{count} dépôts',
+    countOne: '1 dépôt',
     searchPlaceholder: 'Rechercher un dépôt…',
     searchAria: 'Rechercher un dépôt',
     filterAria: 'Filtrer les dépôts',
@@ -761,6 +764,8 @@ export const fr: Messages = {
     searchPlaceholder: 'Rechercher une page…',
     searchAria: 'Rechercher une page',
     loadFailed: 'Impossible de détecter les fichiers HTML.',
+    emptyRepository:
+      "Ce dépôt est vide — ajoutez d'abord un index.html sur GitHub, puis revenez.",
     contentsFailed: 'Impossible de lister le contenu du dépôt.',
     empty: 'Aucun fichier HTML trouvé.',
     noMatch: 'Aucune page ne correspond à votre recherche.',
@@ -794,6 +799,8 @@ export const fr: Messages = {
       'Un titre ou paragraphe contient encore son texte de départ (« New p ») — modifiez-le ou supprimez-le, puis réenregistrez.',
     imageSrcMissing:
       "Une image n'a pas de source — téléversez un fichier ou choisissez une image existante, ou supprimez l'image, puis réenregistrez.",
+    imagesMissing:
+      'Une photo que vous avez téléversée a disparu de la branche de validation (la modification précédente a été rejetée). Rechargez la page, ou retirez la photo et enregistrez à nouveau.',
     containsFormatting: 'Contient un lien ou de la mise en forme',
     markupWarning:
       'Ce bloc contient un lien ou de la mise en forme. Enregistrer votre modification le remplacera par du texte simple.',
@@ -822,6 +829,7 @@ export const fr: Messages = {
     tagP: 'Paragraphe',
     tagImg: 'Image',
     imageSrc: "Source de l'image",
+    imageAlt: 'Texte alternatif (accessibilité)',
     uploadImage: 'Téléverser une image',
     browseFile: 'Parcourir…',
     noFileSelected: 'Aucun fichier sélectionné',
@@ -829,6 +837,8 @@ export const fr: Messages = {
     imageTypeRejected: 'Les images doivent être des fichiers png, jpg, jpeg, gif, webp ou avif.',
     imageShrunk: 'Photo réduite de {from} à {to}.',
     imageUnreadable: "Cette photo n'a pas pu être lue comme image. Essayez un export JPG ou PNG.",
+    editAltOnlyImages: "Le texte alternatif n'est disponible que pour les images.",
+    altValueRequired: 'La valeur du texte alternatif est requise.',
     textPlaceholder: 'Texte {tag}',
     deleteTitle: "Supprimer l'élément",
     deleteMessage:
@@ -912,6 +922,7 @@ export const fr: Messages = {
     createFailed: "Impossible de créer l'accès.",
     resetFailed: 'Impossible de réinitialiser le mot de passe.',
     actionFailed: "Impossible d'exécuter cette action. Veuillez réessayer.",
+    revokedActionFailed: "Cet accès a été révoqué. L'action n'a pas été appliquée.",
     adminOnly: 'Seuls les administrateurs peuvent gérer les accès clients.',
   },
   deploy: {
@@ -1011,6 +1022,11 @@ export const fr: Messages = {
   notFound: {
     title: 'Page introuvable',
     body: "La page que vous recherchez n'existe pas.",
+    action: 'Retour à l’accueil',
+  },
+  errorBoundary: {
+    title: 'Une erreur est survenue',
+    retry: 'Réessayer',
   },
   oauth: {
     failedTitle: 'Échec de la connexion',

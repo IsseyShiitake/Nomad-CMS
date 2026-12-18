@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { config } from '@/config';
-import { useAuth } from '@/services/auth';
+import { useAuth, useGithubLogin } from '@/services/auth';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/services/theme';
 import { HelpCenter } from '@/features/help/HelpCenter';
@@ -23,6 +23,7 @@ export function Header({
   const { m } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const { user, isAuthenticated, isLoading, login, logout } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
   const [helpOpen, setHelpOpen] = useState(false);
 
   return (
@@ -79,9 +80,14 @@ export function Header({
             <Link className="header__client-link" to="/login">
               {m.auth.clientLink}
             </Link>
-            <button type="button" className="header__button header__button--primary" onClick={login}>
+            <button type="button" className="header__button header__button--primary" onClick={handleLogin}>
               {m.header.signInGithub}
             </button>
+            {loginError && (
+              <p className="header__login-error" role="alert">
+                {loginError}
+              </p>
+            )}
           </>
         )}
       </div>
