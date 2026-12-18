@@ -70,7 +70,17 @@ afterEach(() => {
 describe('ClientPagesPage', () => {
   it('welcomes the client and shows the locked repo as a hero tile', async () => {
     vi.mocked(getSession).mockResolvedValue(CLIENT_SESSION);
-    vi.mocked(listPages).mockResolvedValue(PAGES);
+    // The hint renders only while the page list loads, so the load is held
+    // open here. With an already-resolved mock the assertion below raced the
+    // state flush and failed on CI (2026-12-18): the hint was gone by the
+    // time it ran.
+    let finishLoading: (pages: typeof PAGES) => void = () => {};
+    vi.mocked(listPages).mockImplementation(
+      () =>
+        new Promise<typeof PAGES>((resolve) => {
+          finishLoading = resolve;
+        }),
+    );
 
     renderPage();
 
@@ -79,7 +89,13 @@ describe('ClientPagesPage', () => {
     });
     expect(screen.getByText('Your pages are loading — pick one to edit')).not.toBeNull();
     expect(screen.getByRole('button', { name: 'site' })).not.toBeNull();
-    // The page list stays hidden until the hero tile is selected.
+
+    finishLoading(PAGES);
+    // Once the pages arrive the hint goes, and the page list stays hidden
+    // until the hero tile is selected.
+    await waitFor(() => {
+      expect(screen.queryByText('Your pages are loading — pick one to edit')).toBeNull();
+    });
     expect(screen.queryAllByRole('link')).toHaveLength(0);
   });
 
