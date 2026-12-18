@@ -20,7 +20,7 @@ import {
   resetClientPassword,
   revokeClient,
 } from '@/api';
-import { I18nProvider, useI18n } from '@/i18n';
+import { I18nProvider, STORAGE_KEY, useI18n } from '@/i18n';
 import { ApiClientError } from '@/api/client';
 import { SettingsPage } from './SettingsPage';
 import type { ClientAccess, Repository, ReviewPullRequest } from '@cms/shared';
@@ -106,6 +106,15 @@ function renderPage() {
 
 afterEach(() => {
   cleanup();
+  // The locale test below writes `cms.locale` through the provider. Where
+  // the test environment has a working localStorage (CI on Node 22), that
+  // value leaked into every later test and rendered the page in French;
+  // clear it so each test starts from the default locale.
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    /* no storage in this environment */
+  }
   vi.mocked(createClient).mockReset();
   vi.mocked(deleteClient).mockReset();
   vi.mocked(listClients).mockReset();
