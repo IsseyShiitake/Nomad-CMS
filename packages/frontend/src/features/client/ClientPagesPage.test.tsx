@@ -155,13 +155,20 @@ describe('ClientPagesPage', () => {
 
   it('hides the "Your pages are loading" hint once loading finished (audit 2026-12-14)', async () => {
     vi.mocked(getSession).mockResolvedValue(CLIENT_SESSION);
+    vi.mocked(listPages).mockClear();
     vi.mocked(listPages).mockResolvedValue(PAGES);
 
     renderPage();
 
     // The hint is honest while the load runs, then it must go — the old
-    // version rendered "your pages are loading" forever.
-    await screen.findByText(/Your pages are loading/);
+    // version rendered "your pages are loading" forever. It is visible for a
+    // single render commit, so catching it here would race; the first test in
+    // this file holds the load open and proves it appears while pending. Wait
+    // for this test's load to start, then guard that the hint is gone once it
+    // has finished.
+    await waitFor(() => {
+      expect(listPages).toHaveBeenCalled();
+    });
     await waitFor(() => {
       expect(screen.queryByText(/Your pages are loading/)).toBeNull();
     });
