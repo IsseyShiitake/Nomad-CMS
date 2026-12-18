@@ -108,14 +108,15 @@ export function ElementEditor({
 
   /** Handles a selected local image file.
    *
-   * Client-side pre-checks mirror the backend gates (extension allowlist,
-   * MAX_IMAGE_BYTES — 1 MiB, the Workers Free CPU budget) so an invalid
-   * pick is rejected before it is ever queued — instead of uploading fully
-   * and failing at save time. */
+   * The extension allowlist is checked here (the SVG ban depends on it).
+   * Oversize photos are NOT refused: the browser shrinks them at save time
+   * (D9). The exception is a GIF over the cap — a re-encode would silently
+   * drop the animation — so those keep the pick-time refusal. */
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (file) {
-      if (file.size > MAX_IMAGE_BYTES) {
+      const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
+      if (file.size > MAX_IMAGE_BYTES && isGif) {
         setFileName(null);
         setFileError(m.editor.imageTooLarge);
       } else if (!sanitizeImageFileName(file.name)) {

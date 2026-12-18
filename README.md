@@ -110,7 +110,7 @@ The bundle's `wrangler.toml` also carries a daily `[triggers]` cron (04:17 UTC) 
 
 **Can I run two instances on one account?** Yes — different Worker names. The setup script namespaces the KV storage per instance automatically.
 
-**How much does it cost?** The free tiers of Cloudflare Workers/KV are enough for personal use. Note that the Workers Free plan allows ~10 ms of CPU per request, which is why photo uploads are limited to **1 MiB** (`MAX_IMAGE_BYTES` in `packages/shared/src/path.ts`); HTML pages keep a 10 MiB limit. On a Paid plan an operator can raise `MAX_IMAGE_BYTES` and rebuild.
+**How much does it cost?** The free tiers of Cloudflare Workers/KV are enough for personal use. Note that the Workers Free plan allows ~10 ms of CPU per request, which is why photos over **1 MiB** (`MAX_IMAGE_BYTES` in `packages/shared/src/path.ts`) are shrunk in your browser at save time: the Worker never compresses anything, JPEG photos stay JPEG, other formats become WebP or PNG, and the original file never leaves your device. GIFs over the cap are refused (shrinking would drop the animation). HTML pages keep a 10 MiB limit. On a Paid plan an operator can raise `MAX_IMAGE_BYTES` and rebuild.
 
 ## Security model
 

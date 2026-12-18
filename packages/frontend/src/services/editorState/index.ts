@@ -90,6 +90,13 @@ export interface EditorState {
   /** The last save error, if any. */
   saveError: string | null;
 
+  /**
+   * Shrink note (D9): the queued file's size vs the committed asset's size
+   * of the first photo THIS save shrunk, or null when nothing was shrunk.
+   * Cleared at the start of every save attempt; the editor UI renders it.
+   */
+  imageShrunkNote: { fromBytes: number; toBytes: number } | null;
+
   /** The repository's existing image assets, for the editor's picker. */
   images: ImageAsset[];
 
@@ -224,6 +231,7 @@ export class InMemoryEditorController implements EditorController {
   isDirty = false;
   isSaving = false;
   saveError: string | null = null;
+  imageShrunkNote: { fromBytes: number; toBytes: number } | null = null;
   pendingApprovalUrl: string | null = null;
   canUndo = false;
 
@@ -476,6 +484,7 @@ export class InMemoryEditorController implements EditorController {
 
     this.isSaving = true;
     this.saveError = null;
+    this.imageShrunkNote = null;
 
     try {
       // Phase 1 — upload pending images. Reuse paths already committed in a
@@ -487,7 +496,19 @@ export class InMemoryEditorController implements EditorController {
       for (const [uid, file] of this.pendingImageUploads) {
         if (!this.document.elements.some((element) => element.uid === uid)) continue;
         const existing = this.committedImagePaths.get(uid);
-        const path = existing ?? (await this.imageManager.uploadImage(this.owner, this.repo, file)).path;
+        let path: string;
+        if (existing) {
+          path = existing;
+        } else {
+          const asset = await this.imageManager.uploadImage(this.owner, this.repo, file);
+          // The manager shrinks oversize photos (D9); a committed asset
+          // smaller than the queued file means that happened — the editor
+          // tells the person (the original stays only on their device).
+          if (asset.size < file.size && !this.imageShrunkNote) {
+            this.imageShrunkNote = { fromBytes: file.size, toBytes: asset.size };
+          }
+          path = asset.path;
+        }
         this.committedImagePaths.set(uid, path);
         srcUpdates.set(uid, path);
       }

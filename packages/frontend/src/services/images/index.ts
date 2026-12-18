@@ -9,6 +9,7 @@
 
 import type { ImageAsset } from '@cms/shared';
 import { listImages as apiListImages, uploadImage as apiUploadImage } from '@/api';
+import { shrinkOversizeImage } from './shrink';
 
 /** Operations the image manager exposes to the UI. */
 export interface ImageManager {
@@ -34,7 +35,12 @@ export class ApiImageManager implements ImageManager {
 
   /** Uploads an image and returns the committed asset. */
   async uploadImage(owner: string, repo: string, file: File): Promise<ImageAsset> {
-    const result = await apiUploadImage(owner, repo, file);
+    // Oversize photos are shrunk in the browser first (D9): the Free-plan
+    // backend cannot compress anything, so a photo over MAX_IMAGE_BYTES
+    // would otherwise be a guaranteed refusal. Files at or under the cap
+    // pass through untouched.
+    const uploadable = await shrinkOversizeImage(file);
+    const result = await apiUploadImage(owner, repo, uploadable);
     if (!result.success || !result.image) {
       throw new Error(result.error ?? 'Image upload failed.');
     }

@@ -7,13 +7,23 @@
  * documents (real `closest`/`getAttribute`) to verify the walk.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { en, fr } from '@/i18n/messages';
 import { I18nProvider } from '@/i18n';
 import { AuthProvider } from '@/services/auth';
 import { describeSaveError, EditorView, resolveClickedElementId } from './EditorView';
-import { getDeployLinks, getDeployRun, getPage, getSession, publishRepository, savePage } from '@/api';
+import {
+  getDeployLinks,
+  getDeployRun,
+  getPage,
+  getSession,
+  listImages,
+  publishRepository,
+  savePage,
+  uploadImage,
+} from '@/api';
 
 vi.mock('@/api', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -24,6 +34,7 @@ vi.mock('@/api', async (importOriginal) => ({
   publishRepository: vi.fn(),
   getDeployRun: vi.fn(),
   listImages: vi.fn(),
+  uploadImage: vi.fn(),
 }));
 
 function parse(html: string): Document {
@@ -67,6 +78,17 @@ describe('describeSaveError review_closed (audit 2026-12-14)', () => {
     );
     expect(describeSaveError('review_closed', fr)).toBe(
       'Cette modification a déjà été examinée pendant votre enregistrement. Enregistrez à nouveau pour la soumettre une nouvelle fois.',
+    );
+  });
+});
+
+describe('describeSaveError image_unreadable (audit follow-up, D9)', () => {
+  it('localizes the unreadable-image save failure in English and French', () => {
+    expect(describeSaveError('image_unreadable', en)).toBe(
+      'This photo could not be read as an image. Try a JPG or PNG export.',
+    );
+    expect(describeSaveError('image_unreadable', fr)).toBe(
+      "Cette photo n'a pas pu être lue comme image. Essayez un export JPG ou PNG.",
     );
   });
 });
@@ -209,3 +231,117 @@ describe('EditorView autoPublish run tracking (audit 2026-12-14)', () => {
     expect(screen.queryByText(/Live at/)).toBeNull();
   });
 });
+
+describe('EditorView shrink note (audit follow-up, D9)', () => {
+  const SHRINK_FIXTURE =
+    '<!doctype html><html><head><title>T</title></head><body><img data-editable src="/old.png" alt="old"></body></html>';
+
+  const ADMIN_SESSION = {
+    user: { id: 1, login: 'octocat', name: null, avatarUrl: null },
+    kind: 'admin' as const,
+    repoLock: null,
+  };
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.mocked(getSession).mockReset();
+    vi.mocked(getPage).mockReset();
+    vi.mocked(savePage).mockReset();
+    vi.mocked(getDeployLinks).mockReset();
+    vi.mocked(getDeployRun).mockReset();
+    vi.mocked(publishRepository).mockReset();
+    vi.mocked(listImages).mockReset();
+    vi.mocked(uploadImage).mockReset();
+  });
+
+  it('tells the person the photo was shrunk, with the sizes', async () => {
+    // jsdom has neither createImageBitmap nor a 2D canvas: the shrink runs
+    // for real against the same stubs the browser would satisfy.
+    const context = {
+      imageSmoothingQuality: '',
+      fillStyle: '',
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+    };
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => context,
+      toBlob: (callback: (blob: Blob | null) => void) => {
+        callback(new Blob([new Uint8Array(315000)], { type: 'image/jpeg' }));
+      },
+    };
+    const realCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation(((tagName: string) =>
+      tagName === 'canvas'
+        ? (canvas as unknown as HTMLCanvasElement)
+        : realCreateElement(tagName)) as typeof document.createElement);
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 4000, height: 3000, close: vi.fn() }) as unknown as ImageBitmap),
+    );
+
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'index.html',
+      content: SHRINK_FIXTURE,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    vi.mocked(listImages).mockResolvedValue([]);
+    vi.mocked(getDeployLinks).mockResolvedValue([]); // admin: auto-publish finds nothing
+    vi.mocked(uploadImage).mockResolvedValue({
+      success: true,
+      image: {
+        path: 'images/photo.jpg',
+        name: 'photo.jpg',
+        size: 315000,
+        mimeType: 'image/jpeg',
+        sha: 'sha',
+        updatedAt: null,
+      },
+      error: null,
+    });
+
+    const { container } = renderEditorViewInRouter(
+      <>
+        <I18nProvider>
+          <AuthProvider>
+            <EditorView
+              owner="octocat"
+              repo="site"
+              path="index.html"
+              backTo="/pages"
+              backLabel="Pages"
+            />
+          </AuthProvider>
+        </I18nProvider>
+      </>,
+    );
+
+    await screen.findByRole('textbox'); // the img row's src field — the page is loaded
+    const picker = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(picker).not.toBeNull();
+    fireEvent.change(picker, {
+      target: { files: [new File([new Uint8Array(3 * 1024 * 1024)], 'photo.jpg', { type: 'image/jpeg' })] },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Photo shrunk from 3.0 MB to 0.3 MB.')).not.toBeNull();
+    });
+  });
+});
+
+/** Renders children under a memory router at /editor (useBlocker requires a data router). */
+function renderEditorViewInRouter(children: ReactNode) {
+  const router = createMemoryRouter(
+    [{ path: '/editor', element: children }, { path: '/pages', element: <div>pages</div> }],
+    { initialEntries: ['/editor'] },
+  );
+  return render(<RouterProvider router={router} />);
+}

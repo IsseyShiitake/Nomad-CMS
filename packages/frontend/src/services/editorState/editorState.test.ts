@@ -935,3 +935,76 @@ describe('InMemoryEditorController review_closed mapping (audit 2026-12-14)', ()
     expect(controller.isDirty).toBe(true);
   });
 });
+
+describe('InMemoryEditorController shrink note (audit follow-up, D9)', () => {
+  function makeController(imageManager: ImageManager): InMemoryEditorController {
+    return new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager,
+    });
+  }
+
+  async function loadAndQueue(controller: InMemoryEditorController, file: File) {
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'index.html',
+      content: FIXTURE,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    const document = await controller.loadPage('index.html', 'generic');
+    const img = document.elements.find((element) => element.tagName === 'img')!;
+    controller.registerImageUpload(img.id, file);
+  }
+
+  it('records the shrink sizes when the committed asset is smaller than the queued file', async () => {
+    const imageManager: ImageManager = {
+      uploadImage: async () => ({
+        path: 'images/big.jpg',
+        name: 'big.jpg',
+        size: 315000,
+        mimeType: 'image/jpeg',
+        sha: 'sha',
+        updatedAt: null,
+      }),
+      listImages: async () => [],
+    };
+    const controller = makeController(imageManager);
+    await loadAndQueue(
+      controller,
+      new File([new Uint8Array(3 * 1024 * 1024)], 'big.jpg', { type: 'image/jpeg' }),
+    );
+    vi.mocked(savePage).mockResolvedValueOnce({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save();
+
+    expect(controller.saveError).toBeNull();
+    expect(controller.imageShrunkNote).toEqual({ fromBytes: 3 * 1024 * 1024, toBytes: 315000 });
+  });
+
+  it('records no note when the committed asset is not smaller than the queued file', async () => {
+    const imageManager: ImageManager = {
+      uploadImage: async () => ({
+        path: 'images/small.png',
+        name: 'small.png',
+        size: 1024,
+        mimeType: 'image/png',
+        sha: 'sha',
+        updatedAt: null,
+      }),
+      listImages: async () => [],
+    };
+    const controller = makeController(imageManager);
+    await loadAndQueue(
+      controller,
+      new File([new Uint8Array(1024)], 'small.png', { type: 'image/png' }),
+    );
+    vi.mocked(savePage).mockResolvedValueOnce({ success: true, sha: 'sha-2', error: null });
+
+    await controller.save();
+
+    expect(controller.saveError).toBeNull();
+    expect(controller.imageShrunkNote).toBeNull();
+  });
+});

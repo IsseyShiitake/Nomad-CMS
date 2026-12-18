@@ -286,8 +286,8 @@ describe('ElementEditor inline-markup warning', () => {
   });
 });
 
-describe('ElementEditor file size gate (audit 2026-12-14, D7)', () => {
-  it('rejects a 1 MiB + 1 byte pick with imageTooLarge and never queues it', () => {
+describe('ElementEditor file size gate (audit 2026-12-14, D7 + D9 shrink-at-save)', () => {
+  it('queues an oversize JPEG pick — the browser shrinks it at save time (D9)', () => {
     const callbacks = makeCallbacks();
     render(
       <I18nProvider>
@@ -304,10 +304,36 @@ describe('ElementEditor file size gate (audit 2026-12-14, D7)', () => {
     );
 
     const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
-    const tooLarge = new File([new Uint8Array(1024 * 1024 + 1)], 'photo.png', {
-      type: 'image/png',
+    const oversize = new File([new Uint8Array(1024 * 1024 + 1)], 'photo.jpg', {
+      type: 'image/jpeg',
     });
-    fireEvent.change(picker, { target: { files: [tooLarge] } });
+    fireEvent.change(picker, { target: { files: [oversize] } });
+
+    expect(screen.queryByText('Image must be 1 MiB or smaller.')).toBeNull();
+    expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', oversize);
+  });
+
+  it('still refuses an oversize GIF pick with imageTooLarge (a re-encode would drop the animation)', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const tooLargeGif = new File([new Uint8Array(1024 * 1024 + 1)], 'cat.gif', {
+      type: 'image/gif',
+    });
+    fireEvent.change(picker, { target: { files: [tooLargeGif] } });
 
     expect(screen.getByText('Image must be 1 MiB or smaller.')).not.toBeNull();
     expect(callbacks.onImageFile).not.toHaveBeenCalled();
