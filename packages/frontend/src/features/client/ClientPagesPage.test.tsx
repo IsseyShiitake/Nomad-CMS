@@ -71,16 +71,17 @@ describe('ClientPagesPage', () => {
   it('welcomes the client and shows the locked repo as a hero tile', async () => {
     vi.mocked(getSession).mockResolvedValue(CLIENT_SESSION);
     // The hint renders only while the page list loads, so the load is held
-    // open here. With an already-resolved mock the assertion below raced the
-    // state flush and failed on CI (2026-12-18): the hint was gone by the
-    // time it ran.
+    // open here. Two ordering traps, both seen on 2026-12-18: with an
+    // already-resolved mock the hint was gone before the assertion ran, and
+    // a resolver assigned INSIDE the mock was still the no-op when the test
+    // released it (the component's effect had not called listPages yet), so
+    // the load never finished. The promise is therefore created before
+    // render and the mock only hands it out.
     let finishLoading: (pages: typeof PAGES) => void = () => {};
-    vi.mocked(listPages).mockImplementation(
-      () =>
-        new Promise<typeof PAGES>((resolve) => {
-          finishLoading = resolve;
-        }),
-    );
+    const pendingPages = new Promise<typeof PAGES>((resolve) => {
+      finishLoading = resolve;
+    });
+    vi.mocked(listPages).mockReturnValue(pendingPages);
 
     renderPage();
 
