@@ -1,9 +1,9 @@
 /**
  * Unit tests for the deferred platform-login intent.
  *
- * sessionStorage is stubbed with a plain map: the harness's jsdom flags
- * storage as unavailable, and the module must degrade gracefully anyway
- * (that path is asserted here too).
+ * sessionStorage is stubbed with a plain map so each case controls it
+ * exactly, including the unavailable-storage path the module must degrade
+ * gracefully on (asserted here too).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {

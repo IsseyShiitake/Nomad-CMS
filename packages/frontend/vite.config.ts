@@ -124,6 +124,8 @@ export default defineConfig(({ mode }) => {
     test: {
       environment: 'jsdom',
       include: ['src/**/*.test.{ts,tsx}'],
+      // One in-memory Web Storage per test file, cleared after every test.
+      setupFiles: [fileURLToPath(new URL('./src/test/setup.ts', import.meta.url))],
     },
   };
 });
