@@ -43,7 +43,7 @@ export async function shrinkOversizeImage(file: File): Promise<File> {
   if (typeof createImageBitmap !== 'function') throw new Error('image_unreadable');
   let source: ImageBitmap;
   try {
-    source = await createImageBitmap(file);
+    source = await createImageBitmap(file, { imageOrientation: 'from-image' });
   } catch {
     throw new Error('image_unreadable');
   }
