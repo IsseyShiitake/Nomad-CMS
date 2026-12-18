@@ -93,6 +93,15 @@ describe('shrinkOversizeImage (audit follow-up, D9)', () => {
     expect(context.fillRect).toHaveBeenCalled();
   });
 
+  it('asks the decoder to apply the photo EXIF orientation explicitly', async () => {
+    stubCanvasApi([new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' })]);
+    const file = new File([new Uint8Array(3 * MB)], 'photo.jpg', { type: 'image/jpeg' });
+
+    await shrinkOversizeImage(file);
+
+    expect(createImageBitmap).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+  });
+
   it('passes a file at or under the cap through untouched', async () => {
     // No stubs: a pass-through must never touch the canvas or the decoder.
     const atCap = new File([new Uint8Array(MB)], 'photo.jpg', { type: 'image/jpeg' });
