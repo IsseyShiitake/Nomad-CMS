@@ -204,7 +204,11 @@ export function HostingPlatformsCard() {
               <button
                 type="submit"
                 className={oauthAvailable[platform] ? 'btn' : 'btn btn--primary'}
-                disabled={isConnecting || !tokens[platform].trim()}
+                disabled={
+                  isConnecting ||
+                  !tokens[platform].trim() ||
+                  (platform === 'cloudflare' && !accountIds[platform].trim())
+                }
               >
                 {isConnecting ? m.deploy.connecting : m.deploy.connect}
               </button>

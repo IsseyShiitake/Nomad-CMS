@@ -17,7 +17,7 @@
  *   GITHUB_TOKEN=ghp_... node scripts/seed-local.mjs     # explicit token
  *   CLIENT_REPO=owner/repo node scripts/seed-local.mjs   # client's locked repo
  */
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,7 +38,9 @@ const ENTRIES_DIR = join(KV_STATE_DIR, 'miniflare-KVNamespaceObject');
 const FAKE_GITHUB_TOKEN = 'ghp_local-demo-token';
 const CLIENT_ID = 'acme-demo';
 const CLIENT_PASSWORD = 'demo-password-1';
-const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+// Matches production: sessions carry a 400-day TTL (the browser cookie
+// ceiling) and slide on activity.
+const SESSION_TTL_MS = 400 * 24 * 3600 * 1000;
 
 const subtle = webcrypto.subtle;
 
@@ -117,6 +119,17 @@ function randomHex(bytes) {
   return Buffer.from(webcrypto.getRandomValues(new Uint8Array(bytes))).toString('hex');
 }
 
+/**
+ * Mirrors sessionKey() in src/services/auth/session.ts (audit 2026-12-14,
+ * D1): the KV key is `session:` + the lowercase hex SHA-256 of the token,
+ * never the token itself. node:crypto's digest('hex') yields the same
+ * lowercase hex string the WebCrypto loop in session.ts builds, so a seeded
+ * session is found by the dev Worker.
+ */
+function sessionKey(token) {
+  return `session:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
+}
+
 // 1. SESSION_ENCRYPTION_KEY from .dev.vars.
 const devVars = readFileSync(join(BACKEND_DIR, '.dev.vars'), 'utf8');
 const keyMatch = devVars.match(/^SESSION_ENCRYPTION_KEY=(.+)$/m);
@@ -169,7 +182,7 @@ if (reuseIndex !== -1) {
   const token = process.argv[reuseIndex + 1];
   if (!token) fail('--reuse-session requires a session token argument');
   const db = new DatabaseSync(entriesDbPath, { readOnly: true });
-  const row = db.prepare('SELECT blob_id FROM _mf_entries WHERE key = ?').get(`session:${token}`);
+  const row = db.prepare('SELECT blob_id FROM _mf_entries WHERE key = ?').get(sessionKey(token));
   db.close();
   if (!row) fail(`Session ${token} not found in local KV state`);
   const blobPath = join(KV_STATE_DIR, namespaceId, 'blobs', row.blob_id);
@@ -261,7 +274,7 @@ function putEntry(key, value, expiration) {
   insert.run(key, blobId, expiration);
 }
 
-putEntry(`session:${sessionToken}`, JSON.stringify(sessionRecord), Date.now() + SESSION_TTL_MS);
+putEntry(sessionKey(sessionToken), JSON.stringify(sessionRecord), Date.now() + SESSION_TTL_MS);
 putEntry(`client:${CLIENT_ID}`, JSON.stringify(clientRecord), null);
 db.close();
 

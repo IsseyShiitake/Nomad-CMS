@@ -124,7 +124,7 @@ and redirect URIs as `[vars]` (`CLOUDFLARE_OAUTH_CLIENT_ID` /
 | GET | `/projects` | List all connected platforms' projects | admin |
 | GET | `/links/:owner/:repo` | Platform projects linked to a repository | any session (repo-lock enforced) |
 | POST | `/links/:owner/:repo/publish` | Trigger production deployments | admin |
-| GET | `/links/:owner/:repo/status` | Latest deployment summaries | any session (repo-lock enforced) |
+| GET | `/links/:owner/:repo/run` | The recorded publish run with live states | any session (repo-lock enforced) |
 
 Errors map consistently: a rejected platform token becomes
 `401 platform_token_invalid` (the UI shows a reconnect hint), rate limits

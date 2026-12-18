@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { NavLink } from 'react-router';
 import { config } from '@/config';
-import { useAuth } from '@/services/auth';
+import { useAuth, useGithubLogin } from '@/services/auth';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/services/theme';
 import { HelpCenter } from '@/features/help/HelpCenter';
@@ -27,6 +27,7 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
   const { m, locale, setLocale } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const { isClient, isAuthenticated, user, login, logout } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
   const [helpOpen, setHelpOpen] = useState(false);
 
   // Escape closes the drawer while it is open (same pattern as Modal).
@@ -144,9 +145,16 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
               </button>
             </div>
           ) : (
-            <button type="button" className="btn btn--primary" onClick={login}>
-              {m.header.signInGithub}
-            </button>
+            <>
+              <button type="button" className="btn btn--primary" onClick={handleLogin}>
+                {m.header.signInGithub}
+              </button>
+              {loginError && (
+                <p className="sidebar__login-error" role="alert">
+                  {loginError}
+                </p>
+              )}
+            </>
           )}
         </div>
       </nav>

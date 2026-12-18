@@ -1641,3 +1641,260 @@ describe('review-mode save vs merge race (audit 2026-12-14)', () => {
     expect(JSON.stringify(body)).not.toContain('pull/7');
   });
 });
+
+describe('empty repository (B3, audit 2026-12-14)', () => {
+  let ctx: RouteContext;
+  let adminSession: string;
+
+  beforeEach(async () => {
+    const { kv } = mockKv();
+    ctx = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    adminSession = await sessions.createSession(ADMIN_TOKEN, {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const pagesRequest = () =>
+    repositoryRoutes.handle(
+      '/octocat/site/pages',
+      new Request('http://localhost/api/repositories/octocat/site/pages', {
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+
+  it("answers repository_empty with guidance when GitHub's 409 says the repository is empty", async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ message: 'Git Repository is empty.' }), { status: 409 }),
+      ),
+    );
+
+    const response = await pagesRequest();
+
+    expect(response.status).toBe(409);
+    const body = await errorBody(response);
+    expect(body.error?.code).toBe('repository_empty');
+    expect(body.error?.message).toContain('index.html');
+  });
+
+  it('keeps merge_conflict for a sha-mismatch 409', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ message: 'The file was modified on the remote.' }), {
+          status: 409,
+        }),
+      ),
+    );
+
+    const response = await pagesRequest();
+
+    expect(response.status).toBe(409);
+    expect((await errorBody(response)).error?.code).toBe('merge_conflict');
+  });
+});
+
+describe('review-save missing-image guard (audit 2026-12-17, item 8)', () => {
+  let kv: KVNamespace;
+  let ctx: RouteContext;
+  let clientSession: string;
+
+  beforeEach(async () => {
+    ({ kv } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    const store = new ClientStore(kv, KEY);
+    await store.create({
+      clientId: 'acme-corp',
+      label: 'ACME Corp',
+      repo: { owner: 'octocat', repo: 'site' },
+      createdBy: 'octocat',
+      passwordHash: 'hash',
+      salt: 'salt',
+      githubToken: await store.encryptGitHubToken(ADMIN_TOKEN),
+      createdAt: '2026-12-14T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      requireApproval: true,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+    clientSession = await sessions.createClientSession(
+      ADMIN_TOKEN,
+      { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+      { owner: 'octocat', repo: 'site' },
+      'octocat',
+      null,
+      'acme-corp',
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function jsonResponse(payload: unknown, status = 200): Response {
+    return new Response(JSON.stringify(payload), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const OPEN_PR = [
+    {
+      number: 7,
+      html_url: 'https://github.com/octocat/site/pull/7',
+      head: { ref: 'cms/acme-corp' },
+      base: { ref: 'main' },
+      state: 'open',
+    },
+  ];
+
+  /** Fetch mock for a review-mode page save; records tree reads and commits. */
+  function mockReviewSave(tree: unknown[], calls: { puts: string[]; trees: string[] }) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/pulls?') && method === 'GET') return jsonResponse(OPEN_PR);
+        if (url.includes('/branches/') && method === 'GET') {
+          return jsonResponse({ commit: { sha: 'branch-sha' } });
+        }
+        if (url.includes('/git/trees/') && method === 'GET') {
+          calls.trees.push(url);
+          return jsonResponse({ sha: 'tree-sha', tree, truncated: false });
+        }
+        if (method === 'PUT' && url.includes('/contents/')) {
+          calls.puts.push(url);
+          return jsonResponse({
+            content: { path: 'index.html', name: 'index.html', sha: 'new-sha', size: 10 },
+          });
+        }
+        return new Response('{"message":"unmocked"}', { status: 500 });
+      }),
+    );
+  }
+
+  function saveRequest(body: unknown, session = clientSession) {
+    return repositoryRoutes.handle(
+      '/octocat/site/pages/index.html',
+      new Request('http://localhost/api/repositories/octocat/site/pages/index.html', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-cms_session=${session}`,
+          'X-CSRF-Token': 'test',
+        },
+        body: JSON.stringify(body),
+      }),
+      ctx,
+    );
+  }
+
+  it('answers 409 images_missing and commits nothing when an uploaded path is missing from the branch', async () => {
+    const calls = { puts: [] as string[], trees: [] as string[] };
+    // The rebuilt branch carries the page but not the uploaded image.
+    mockReviewSave([{ path: 'index.html', type: 'blob', sha: 'a', size: 1 }], calls);
+
+    const response = await saveRequest({
+      content: '<h1>Edited</h1>',
+      sha: 'file-sha',
+      uploadedPaths: ['images/pic.png'],
+    });
+
+    expect(response.status).toBe(409);
+    expect((await errorBody(response)).error?.code).toBe('images_missing');
+    expect(calls.puts).toHaveLength(0); // nothing committed
+    expect(calls.trees).toHaveLength(1); // the branch tree listed exactly once
+    expect(calls.trees[0]).toContain(encodeURIComponent('cms/acme-corp'));
+  });
+
+  it('commits when every uploaded path is a blob on the branch', async () => {
+    const calls = { puts: [] as string[], trees: [] as string[] };
+    mockReviewSave(
+      [
+        { path: 'index.html', type: 'blob', sha: 'a', size: 1 },
+        { path: 'images/pic.png', type: 'blob', sha: 'b', size: 4 },
+      ],
+      calls,
+    );
+
+    const response = await saveRequest({
+      content: '<h1>Edited</h1>',
+      sha: 'file-sha',
+      uploadedPaths: ['images/pic.png'],
+    });
+
+    expect(response.status).toBe(200);
+    const body = await data<{ success: boolean; pendingApproval?: boolean }>(response);
+    expect(body.success).toBe(true);
+    expect(body.pendingApproval).toBe(true);
+    expect(calls.puts).toHaveLength(1);
+  });
+
+  it('answers 400 for an uploaded path that fails safeAssetPath, before any tree read', async () => {
+    const calls = { puts: [] as string[], trees: [] as string[] };
+    mockReviewSave([], calls);
+
+    const response = await saveRequest({
+      content: '<h1>Edited</h1>',
+      sha: 'file-sha',
+      uploadedPaths: ['../secret.png'],
+    });
+
+    expect(response.status).toBe(400);
+    expect(calls.trees).toHaveLength(0);
+    expect(calls.puts).toHaveLength(0);
+  });
+
+  it('answers 400 for an uploaded path whose base name is not an image file name', async () => {
+    const calls = { puts: [] as string[], trees: [] as string[] };
+    mockReviewSave([], calls);
+
+    const response = await saveRequest({
+      content: '<h1>Edited</h1>',
+      sha: 'file-sha',
+      uploadedPaths: ['images/evil.txt'],
+    });
+
+    expect(response.status).toBe(400);
+    expect(calls.trees).toHaveLength(0);
+    expect(calls.puts).toHaveLength(0);
+  });
+
+  it('does not check uploadedPaths on a non-review save', async () => {
+    const sessions = new SessionManager(kv, KEY);
+    const adminSession = await sessions.createSession(ADMIN_TOKEN, {
+      id: 1,
+      login: 'octocat',
+      name: 'Octocat',
+      avatarUrl: null,
+    });
+    const calls = { puts: [] as string[], trees: [] as string[] };
+    mockReviewSave([], calls);
+
+    const response = await saveRequest(
+      {
+        content: '<h1>Edited</h1>',
+        sha: 'file-sha',
+        uploadedPaths: ['images/missing.png'],
+      },
+      adminSession,
+    );
+
+    expect(response.status).toBe(200);
+    expect(calls.trees).toHaveLength(0); // no tree read outside review mode
+    expect(calls.puts).toHaveLength(1);
+  });
+});

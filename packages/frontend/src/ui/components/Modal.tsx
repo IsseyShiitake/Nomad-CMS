@@ -1,13 +1,20 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 import { useI18n } from '@/i18n';
+import { useFocusTrap } from './useFocusTrap';
 
 /**
  * Reusable modal dialog.
  *
  * Renders an overlay + centered dialog. Closes on overlay click and on
  * Escape. The dialog is only rendered when `open` is true.
+ *
+ * Keyboard containment (audit 2026-12-14, accessibility; extracted into
+ * the shared useFocusTrap hook, audit 2026-12-17 item 14): focus moves
+ * into the dialog on open, Tab and Shift+Tab wrap at the dialog's bounds
+ * so keyboard users never cycle the page behind the overlay, and focus
+ * returns to the trigger on close.
  *
  * The overlay is portaled to document.body: `position: fixed` is
  * contained by any ancestor with a filter/backdrop-filter/transform (the
@@ -34,15 +41,11 @@ export function Modal({
   footer?: ReactNode;
 }) {
   const { m } = useI18n();
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Shared focus trap (audit 2026-12-17, item 14): focus enters the dialog
+  // on open, Tab wraps at its bounds, Escape closes, focus returns to the
+  // trigger on close.
+  useFocusTrap(open, dialogRef, onClose);
 
   if (!open) return null;
 
@@ -53,6 +56,8 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        tabIndex={-1}
+        ref={dialogRef}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="modal__header">

@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 import { useI18n } from '@/i18n';
+import { useFocusTrap } from './useFocusTrap';
 
 /**
  * Reusable confirmation dialog.
@@ -11,12 +12,16 @@ import { useI18n } from '@/i18n';
  * `open` is true; callers control visibility and the confirm/cancel
  * callbacks.
  *
- * The overlay is portaled to document.body and closes on Escape, exactly
- * like Modal: `position: fixed` is contained by any ancestor with a
- * filter/backdrop-filter/transform, so an in-place overlay inside such an
- * ancestor would be sized against the ancestor instead of the viewport.
- * (Current usages sit outside filtered ancestors; this keeps the next
- * usage safe by construction.)
+ * Keyboard containment (audit 2026-12-14, accessibility; extracted into
+ * the shared useFocusTrap hook, audit 2026-12-17 item 14): focus enters
+ * the dialog on open, Tab wraps at its bounds, focus returns to the
+ * trigger on close, Escape cancels.
+ *
+ * The overlay is portaled to document.body: `position: fixed` is contained
+ * by any ancestor with a filter/backdrop-filter/transform, so an in-place
+ * overlay inside such an ancestor would be sized against the ancestor
+ * instead of the viewport. (Current usages sit outside filtered ancestors;
+ * this keeps the next usage safe by construction.)
  */
 export function ConfirmDialog({
   open,
@@ -24,6 +29,7 @@ export function ConfirmDialog({
   message,
   confirmLabel,
   cancelLabel,
+  confirmDisabled,
   onConfirm,
   onCancel,
 }: {
@@ -37,21 +43,21 @@ export function ConfirmDialog({
   confirmLabel?: string;
   /** Label for the cancel button (defaults to the translated "Cancel"). */
   cancelLabel?: string;
+  /**
+   * Disables the confirm button (audit 2026-12-17, follow-up B): while a
+   * destructive request is in flight the button must not fire again. The
+   * focus trap's `disabled` filter keeps it out of the tab order too.
+   * Optional — absent means enabled, so existing callers are unchanged.
+   */
+  confirmDisabled?: boolean;
   /** Called when the user confirms. */
   onConfirm: () => void;
   /** Called when the user cancels or dismisses. */
   onCancel: () => void;
 }) {
   const { m } = useI18n();
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onCancel();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onCancel]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(open, dialogRef, onCancel);
 
   if (!open) return null;
 
@@ -62,6 +68,8 @@ export function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
+        tabIndex={-1}
+        ref={dialogRef}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <h3 className="confirm-dialog__title" id="confirm-dialog-title">
@@ -72,7 +80,12 @@ export function ConfirmDialog({
           <button type="button" className="btn" onClick={onCancel}>
             {cancelLabel ?? m.common.cancel}
           </button>
-          <button type="button" className="btn btn--danger" onClick={onConfirm}>
+          <button
+            type="button"
+            className="btn btn--danger"
+            onClick={onConfirm}
+            disabled={confirmDisabled}
+          >
             {confirmLabel ?? m.common.confirm}
           </button>
         </div>

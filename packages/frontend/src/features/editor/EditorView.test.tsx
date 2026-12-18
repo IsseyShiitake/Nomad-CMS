@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { en, fr } from '@/i18n/messages';
 import { I18nProvider } from '@/i18n';
 import { AuthProvider } from '@/services/auth';
+import { DomHtmlParser } from '@/services/htmlParser';
 import { describeSaveError, EditorView, resolveClickedElementId } from './EditorView';
 import {
   getDeployLinks,
@@ -89,6 +90,17 @@ describe('describeSaveError image_unreadable (audit follow-up, D9)', () => {
     );
     expect(describeSaveError('image_unreadable', fr)).toBe(
       "Cette photo n'a pas pu être lue comme image. Essayez un export JPG ou PNG.",
+    );
+  });
+});
+
+describe('describeSaveError images_missing (audit 2026-12-17, item 8)', () => {
+  it('localizes the missing-uploaded-image save rejection in English and French', () => {
+    expect(describeSaveError('images_missing', en)).toBe(
+      'A photo you uploaded is missing from the review branch (the earlier change was rejected). Reload the page, or remove the photo and save again.',
+    );
+    expect(describeSaveError('images_missing', fr)).toBe(
+      'Une photo que vous avez téléversée a disparu de la branche de validation (la modification précédente a été rejetée). Rechargez la page, ou retirez la photo et enregistrez à nouveau.',
     );
   });
 });
@@ -230,6 +242,110 @@ describe('EditorView autoPublish run tracking (audit 2026-12-14)', () => {
     });
     expect(screen.queryByText(/Live at/)).toBeNull();
   });
+
+  it('does not say "Live at" when the run settles with one platform failed (review finding 2)', async () => {
+    await seedAndDirtyEditor();
+    // The trigger started TWO platforms; the run settles as {success, error}.
+    vi.mocked(publishRepository).mockResolvedValue({
+      deployments: [
+        { platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state: 'queued' },
+        { platform: 'vercel', projectName: 'site', deploymentId: 'd3', state: 'queued' },
+      ],
+      failures: [],
+    });
+    vi.mocked(getDeployRun).mockResolvedValue({
+      startedAt: '2026-12-14T00:00:00Z',
+      deployments: [
+        {
+          platform: 'cloudflare',
+          projectName: 'site',
+          deploymentId: 'd2',
+          state: 'success',
+          url: 'https://site.pages.dev',
+        },
+        {
+          platform: 'vercel',
+          projectName: 'site',
+          deploymentId: 'd3',
+          state: 'error',
+          url: null,
+        },
+      ],
+      failures: [],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Publishing did not finish/),
+      ).not.toBeNull();
+    });
+    expect(screen.queryByText(/Live at/)).toBeNull();
+  });
+
+  it('does not say "Live at" when the trigger failed one platform even though the other succeeded (review 2026-12-15, finding 5)', async () => {
+    await seedAndDirtyEditor();
+    // The trigger started ONE deployment and failed the other platform:
+    // publishing did not finish — "Live at" must never print, whatever
+    // the started platform settles as.
+    vi.mocked(publishRepository).mockResolvedValue({
+      deployments: [
+        { platform: 'cloudflare', projectName: 'site', deploymentId: 'd2', state: 'queued' },
+      ],
+      failures: [{ platform: 'vercel', error: 'build hook rejected' }],
+    });
+    vi.mocked(getDeployRun).mockResolvedValue({
+      startedAt: '2026-12-15T00:00:00Z',
+      deployments: [
+        {
+          platform: 'cloudflare',
+          projectName: 'site',
+          deploymentId: 'd2',
+          state: 'success',
+          url: 'https://site.pages.dev',
+        },
+      ],
+      failures: [],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Publishing did not finish/),
+      ).not.toBeNull();
+    });
+    expect(screen.queryByText(/Live at/)).toBeNull();
+  });
+
+  it('does not say "Live at" when the polled run carries a failure next to a successful deployment (review 2026-12-15, finding 5)', async () => {
+    await seedAndDirtyEditor();
+    // The trigger started cleanly, but the run record carries a failure
+    // — a successful deployment next to it must not read as live.
+    vi.mocked(getDeployRun).mockResolvedValue({
+      startedAt: '2026-12-15T00:00:00Z',
+      deployments: [
+        {
+          platform: 'cloudflare',
+          projectName: 'site',
+          deploymentId: 'd2',
+          state: 'success',
+          url: 'https://site.pages.dev',
+        },
+      ],
+      failures: [{ platform: 'vercel', error: 'platform token rejected' }],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Publishing did not finish/),
+      ).not.toBeNull();
+    });
+    expect(screen.queryByText(/Live at/)).toBeNull();
+  });
 });
 
 describe('EditorView shrink note (audit follow-up, D9)', () => {
@@ -322,7 +438,7 @@ describe('EditorView shrink note (audit follow-up, D9)', () => {
       </>,
     );
 
-    await screen.findByRole('textbox'); // the img row's src field — the page is loaded
+    await screen.findByRole('textbox', { name: 'Image src' }); // the img row is loaded
     const picker = container.querySelector('input[type="file"]') as HTMLInputElement;
     expect(picker).not.toBeNull();
     fireEvent.change(picker, {
@@ -345,3 +461,150 @@ function renderEditorViewInRouter(children: ReactNode) {
   );
   return render(<RouterProvider router={router} />);
 }
+
+describe('EditorView rows keyed by uid (audit 2026-12-17)', () => {
+  const TWO_IMAGES =
+    '<!doctype html><html><head><title>T</title></head><body>' +
+    '<img data-editable src="/a.png" alt="a"><img data-editable src="/b.png" alt="b">' +
+    '</body></html>';
+
+  const ADMIN_SESSION = {
+    user: { id: 1, login: 'octocat', name: null, avatarUrl: null },
+    kind: 'admin' as const,
+    repoLock: null,
+  };
+
+  /** Parser-side expectation: after an img insert above /b.png, its
+   * selector id shifts (nth-of-type renumbers) while its uid does not. */
+  function bShiftsIdKeepsUid() {
+    const standalone = new DomHtmlParser();
+    const parsed = standalone.parse(TWO_IMAGES, 'editable');
+    const bBefore = parsed.elements[1]!;
+    const outcome = standalone.apply(parsed, {
+      elementId: bBefore.id,
+      type: 'insert-above',
+      value: null,
+      insertTag: 'img',
+    });
+    const bIdAfter = outcome.document!.elements.find((e) => e.uid === bBefore.uid)!.id;
+    expect(bIdAfter).not.toBe(bBefore.id);
+    return { bBefore, bIdAfter };
+  }
+
+  /** Renders the editor with two image rows, a picked file on the second
+   * row, that row activated, and the preview iframe's inner document
+   * stubbed (jsdom renders an empty about:blank frame) with the element's
+   * CURRENT preview stamp carrying a scrollIntoView spy. */
+  async function setupPickedActiveRow() {
+    const { bBefore, bIdAfter } = bShiftsIdKeepsUid();
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getPage).mockResolvedValue({
+      path: 'index.html',
+      content: TWO_IMAGES,
+      sha: 'sha-1',
+      updatedAt: null,
+    });
+    vi.mocked(listImages).mockResolvedValue([]);
+
+    const { container } = renderEditorViewInRouter(
+      <>
+        <I18nProvider>
+          <AuthProvider>
+            <EditorView owner="octocat" repo="site" path="index.html" backTo="/pages" backLabel="Pages" />
+          </AuthProvider>
+        </I18nProvider>
+      </>,
+    );
+
+    const srcInputs = await screen.findAllByRole('textbox', { name: 'Image src' });
+    expect(srcInputs).toHaveLength(2);
+
+    const stamp = document.createElement('div');
+    const scrollSpy = vi.fn();
+    (stamp as unknown as { scrollIntoView: typeof scrollSpy }).scrollIntoView = scrollSpy;
+    stamp.setAttribute('data-cms-element-id', bBefore.id);
+    const fakeDoc = document.implementation.createHTMLDocument('preview');
+    fakeDoc.body.appendChild(stamp);
+    const iframe = container.querySelector('iframe')!;
+    Object.defineProperty(iframe, 'contentDocument', { value: fakeDoc });
+
+    // Pick a file on the second row (/b.png) and activate that row.
+    const rows = () => container.querySelectorAll('li.editor-element');
+    const fileInput = rows()[1].querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File([new Uint8Array(8)], 'photo.jpg', { type: 'image/jpeg' })] },
+    });
+    expect(screen.getByText('photo.jpg')).not.toBeNull();
+    fireEvent.click(rows()[1]);
+    expect(rows()[1].classList.contains('editor-element--active')).toBe(true);
+
+    return { container, rows, bBefore, bIdAfter, stamp, scrollSpy };
+  }
+
+  /** Inserts an image ABOVE the second row's element (the row's own insert
+   * control, tag switched to img): /b.png's selector id shifts. */
+  function insertImageAboveSecondRow(container: HTMLElement) {
+    const secondRow = container.querySelectorAll('li.editor-element')[1];
+    fireEvent.change(secondRow.querySelector('.editor-element__insert select') as HTMLSelectElement, {
+      target: { value: 'img' },
+    });
+    fireEvent.click(
+      secondRow.querySelectorAll('.editor-element__insert button')[0],
+    );
+  }
+
+  afterEach(() => {
+    cleanup();
+    vi.mocked(getSession).mockReset();
+    vi.mocked(getPage).mockReset();
+    vi.mocked(listImages).mockReset();
+    vi.mocked(savePage).mockReset();
+    vi.mocked(getDeployLinks).mockReset();
+    vi.mocked(getDeployRun).mockReset();
+    vi.mocked(publishRepository).mockReset();
+    vi.mocked(uploadImage).mockReset();
+  });
+
+  it('a row that already has a picked file keeps its label across an insert', async () => {
+    const { container } = await setupPickedActiveRow();
+
+    insertImageAboveSecondRow(container);
+
+    // The label must still sit on the /b.png row. Keyed by selector id, the
+    // inserted element STEALS that key (it becomes the 2nd img), the old
+    // row instance is reused for the placeholder, and /b.png's fresh row
+    // loses the pick.
+    const bRowAfter = Array.from(container.querySelectorAll('li.editor-element')).find(
+      (row) =>
+        (row.querySelector('input[aria-label="Image src"]') as HTMLInputElement | null)
+          ?.value === '/b.png',
+    );
+    expect(bRowAfter).toBeDefined();
+    expect(bRowAfter!.textContent).toContain('photo.jpg');
+  });
+
+  it('the active row stays the same element across an insert', async () => {
+    const { container } = await setupPickedActiveRow();
+
+    insertImageAboveSecondRow(container);
+
+    const active = container.querySelector('li.editor-element--active');
+    const activeSrc = active?.querySelector('input[aria-label="Image src"]') as HTMLInputElement;
+    expect(activeSrc?.value).toBe('/b.png');
+  });
+
+  it('the preview scroll target follows the same element across an insert', async () => {
+    const { container, bIdAfter, stamp, scrollSpy } = await setupPickedActiveRow();
+
+    insertImageAboveSecondRow(container);
+    // The reloaded preview re-stamps the shifted element with its NEW id.
+    stamp.setAttribute('data-cms-element-id', bIdAfter);
+    scrollSpy.mockClear();
+
+    // The panel still scrolls the SAME element into view: the scroll target
+    // resolves by uid to the element's current stamp, not the stale id.
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalled();
+    }, { timeout: 3000 });
+  });
+});

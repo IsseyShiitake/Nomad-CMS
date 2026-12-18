@@ -403,8 +403,9 @@ describe('keepAliveGrants (dormant-login cron)', () => {
     expect(await new GitHubGrantStore(kv, KEY).load('octocat')).not.toBeNull();
   });
 
-  it('removes a grant whose refresh is rejected', async () => {
+  it('leaves a grant whose refresh is rejected and reports it as failed (audit 2026-12-17, item 11)', async () => {
     await seedGrant('octocat', { refreshExpiresAt: Date.now() + 30 * 86400_000 });
+    const before = store.get('github-grant:octocat')!.value;
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
@@ -412,8 +413,13 @@ describe('keepAliveGrants (dormant-login cron)', () => {
       }),
     );
     const summary = await keepAliveGrants(kv, KEY, OAUTH);
-    expect(summary.removed).toBe(1);
-    expect(await new GitHubGrantStore(kv, KEY).load('octocat')).toBeNull();
+    expect(summary.failed).toBe(1);
+    expect(summary.removed).toBe(0);
+    // The record survives untouched: the cron must never delete on a
+    // rejected refresh — its read (and any immediate re-read) can be up to
+    // ~60 seconds stale, so a login renewed in that window would be deleted.
+    expect(store.get('github-grant:octocat')!.value).toBe(before);
+    expect(await new GitHubGrantStore(kv, KEY).load('octocat')).not.toBeNull();
   });
 
   it('keeps a grant on transient failure and reports it', async () => {

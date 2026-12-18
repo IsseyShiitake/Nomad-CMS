@@ -2,6 +2,13 @@
 
 Date: 2026-09-16 · Requested by: ravi · Status: **analysis only — nothing implemented**
 
+> **Status note (2026-12-15):** two statements below no longer describe the
+> code. Sign-in is no longer open to any GitHub login — the write-once
+> `OPERATOR_LOGIN` operator slot gates it — and the revocation semantics
+> this analysis assumed were replaced by the durable two-key guard
+> (`client-guard:` / `client-sessions:` KV keys, audit 2026-12-14), which
+> a login in flight can no longer write back. Read as history.
+
 ## The question
 
 > Study the doability of allowing anyone to connect to their GitHub / Cloudflare /

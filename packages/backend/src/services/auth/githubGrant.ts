@@ -137,9 +137,16 @@ export class GitHubGrantStore {
 /**
  * Cron keep-alive: rotates every grant whose refresh token is within
  * GRANT_KEEP_ALIVE_THRESHOLD_MS of expiry, resetting the six-month clock
- * so dormant logins never lapse. Rejected refresh chains are removed
- * (the admin's next sign-in recreates them); transient failures are
- * left for the next daily run. Never logs token values.
+ * so dormant logins never lapse. A REJECTED refresh is counted as failed
+ * and the record is LEFT (audit 2026-12-17, item 11): this read — and any
+ * immediate re-read — can be up to about 60 seconds stale, so deleting
+ * could remove a grant a login renewed in that window, and a
+ * re-read-and-compare reads the same store and closes nothing. The next
+ * sign-in overwrites the record and the record's TTL expires it; until
+ * then a dead grant is retried daily (one failed GitHub call per day).
+ * Transient failures are likewise left for the next daily run. `removed`
+ * stays in the summary shape for the cron log line and is always 0 now.
+ * Never logs token values.
  */
 export async function keepAliveGrants(
   kv: KVNamespace,
@@ -160,13 +167,10 @@ export async function keepAliveGrants(
         const pair = await refreshGitHubToken(oauth.clientId, oauth.clientSecret, grant.refreshToken);
         await grants.save(login, pair);
         summary.rotated += 1;
-      } catch (e) {
-        if (e instanceof RefreshTokenRejectedError) {
-          await grants.remove(login);
-          summary.removed += 1;
-        } else {
-          summary.failed += 1;
-        }
+      } catch {
+        // Item 11: never delete here — count the grant as failed and leave
+        // the record (see the doc comment above for the ruling).
+        summary.failed += 1;
       }
     }
     cursor = listing.list_complete ? undefined : listing.cursor;

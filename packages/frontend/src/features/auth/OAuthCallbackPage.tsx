@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { ApiClientError, exchangeOAuthCode, startPlatformLogin } from '@/api';
-import { useAuth, consumePendingPlatformLogin } from '@/services/auth';
+import { useAuth, useGithubLogin, consumePendingPlatformLogin } from '@/services/auth';
 import { useI18n } from '@/i18n';
 import { FloatingControls } from '@/ui/components/FloatingControls';
 import { Spinner } from '@/ui/components/Spinner';
@@ -51,6 +51,7 @@ export function OAuthCallbackPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { applySession, isAuthenticated, login } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
   const [error, setError] = useState<string | null>(null);
 
   // Set once this mount's own exchange has produced a session, so the
@@ -149,9 +150,10 @@ export function OAuthCallbackPage() {
         <section className="auth-card">
           <h2>{m.oauth.failedTitle}</h2>
           <p>{error}</p>
-          <button type="button" className="btn btn--primary" onClick={login}>
+          <button type="button" className="btn btn--primary" onClick={handleLogin}>
             {m.header.signInGithub}
           </button>
+          {loginError && <p className="auth-card__error" role="alert">{loginError}</p>}
           <a href="/repositories">{m.oauth.backToRepositories}</a>
         </section>
       ) : (

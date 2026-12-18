@@ -37,8 +37,6 @@ interface VercelProject {
     productionBranch?: string;
   } | null;
   latestDeployments: VercelDeployment[];
-  // First custom domain, else the platform-generated project domain.
-  targets?: Record<string, { id?: string; alias?: string[] } | undefined>;
 }
 
 /** Vercel deployment object (subset the CMS uses). */
@@ -331,7 +329,6 @@ export class VercelClient {
         Authorization: `Bearer ${this.token}`,
         'Content-Type': 'application/octet-stream',
         'x-vercel-digest': sha1Hex,
-        'x-vercel-size': String(bytes.byteLength),
       },
       body: bytes,
       signal: AbortSignal.timeout(PLATFORM_TIMEOUT_MS),

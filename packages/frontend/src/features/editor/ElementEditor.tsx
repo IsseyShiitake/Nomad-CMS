@@ -24,6 +24,8 @@ export interface ElementEditorCallbacks {
   onReplaceImage: (elementId: string, src: string) => void;
   /** Registers a local image file for upload on the next save. */
   onImageFile: (elementId: string, file: File) => void;
+  /** Sets the image's alternative text (accessibility, audit 2026-12-14). */
+  onEditAlt: (elementId: string, value: string) => void;
   onInsertAbove: (elementId: string, tag: InsertableTag) => void;
   onInsertBelow: (elementId: string, tag: InsertableTag) => void;
   onDelete: (elementId: string) => void;
@@ -177,6 +179,17 @@ export function ElementEditor({
               >
                 {m.editor.browseFile}
               </button>
+              {/* Every photo needs the chance to be more than decoration:
+                  the alt field is the only way a screen reader can describe
+                  it (accessibility, audit 2026-12-14). */}
+              <input
+                className="editor-element__input"
+                type="text"
+                value={element.alt ?? ''}
+                placeholder={m.editor.imageAlt}
+                aria-label={m.editor.imageAlt}
+                onChange={(event) => callbacks.onEditAlt(element.id, event.target.value)}
+              />
             </div>
             {images.length > 0 && (
               <select

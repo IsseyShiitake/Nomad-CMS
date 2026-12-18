@@ -33,6 +33,25 @@ export interface PageSummary {
   path: string;
 }
 
+/** Request body for PUT /api/repositories/:owner/:repo/pages/:path (save). */
+export interface SavePageRequest {
+  /** The serialized HTML document. */
+  content: string;
+
+  /** SHA of the last loaded/saved file, used for optimistic concurrency. */
+  sha: string | null;
+
+  /**
+   * Review mode (audit 2026-12-17, item 8): repository paths this editor
+   * session uploaded for the current document. The server verifies each one
+   * is a blob on the review branch before committing, so a rejected review
+   * (which deletes the branch) can never leave the page pointing at an
+   * image that exists nowhere. Absent or empty on direct saves — those are
+   * not checked.
+   */
+  uploadedPaths?: string[];
+}
+
 /** Result of saving a page back to the repository. */
 export interface SavePageResult {
   /** Whether the save succeeded. */

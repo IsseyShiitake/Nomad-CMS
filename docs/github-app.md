@@ -58,7 +58,7 @@ backend exchanges it with the client secret.
 1. Create a second OAuth App (or reuse the same app with a different callback) for local development:
    - **Homepage URL:** `http://localhost:5173`
    - **Authorization callback URL:** `http://localhost:5173/auth/callback`
-2. Set the values on the backend only: `GITHUB_CLIENT_ID` and `GITHUB_REDIRECT_URI` (the localhost callback) in `packages/backend/wrangler.toml` `[vars]`, and `GITHUB_CLIENT_SECRET` in `packages/backend/.dev.vars` (gitignored).
+2. Set the values on the backend only, all in `packages/backend/.dev.vars` (gitignored): `GITHUB_CLIENT_ID`, `GITHUB_REDIRECT_URI` (the localhost callback), and `GITHUB_CLIENT_SECRET`. **Never** put the localhost values into `wrangler.toml` — that file ships with a deploy, and a localhost redirect URI in production breaks OAuth sign-in.
 
 ### Expiring tokens and automatic refresh
 
@@ -113,8 +113,10 @@ record, and every `/session` call re-issues the cookie with a fresh
 max-age, so an active login is effectively permanent. A daily cron
 (`wrangler.toml [triggers]`, 04:17 UTC) additionally rotates any grant
 whose refresh token is within 45 days of its six-month expiry
-(`keepAliveGrants`), so even a completely dormant login never lapses.
-Client passwords never expire.
+(`keepAliveGrants`), so the GRANT never expires. The session itself is
+the limit: a login that makes no request for 400 days ends, and signing
+in again is needed once (the kept-alive grant means no GitHub
+re-authorization is asked for). Client passwords never expire.
 
 Sessions still end immediately when they should: logout, the
 token-invalid purge, and the revoked/deleted-access re-check are

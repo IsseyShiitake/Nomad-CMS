@@ -8,6 +8,7 @@ import type {
   PageSummary,
   Repository,
   RepositoryFile,
+  SavePageRequest,
   SavePageResponse,
   SavePageResult,
 } from '@cms/shared';
@@ -23,11 +24,6 @@ import type {
 /** Lists repositories the authenticated user can access. */
 export async function listRepositories(): Promise<Repository[]> {
   return apiRequest<ListRepositoriesResponse>('/api/repositories', {});
-}
-
-/** Fetches a single repository's metadata. */
-export async function getRepository(owner: string, repo: string): Promise<Repository> {
-  return apiRequest<Repository>(`/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {});
 }
 
 /** Lists files and directories at a repository path. */
@@ -55,6 +51,10 @@ export async function getPage(owner: string, repo: string, path: string): Promis
 
 /**
  * Saves (commits) a page's HTML back to the repository.
+ *
+ * `uploadedPaths` (audit 2026-12-17, item 8) carries the repository paths
+ * this editor session uploaded for the current document; the backend checks
+ * them against the review branch before committing a review-mode save.
  */
 export async function savePage(
   owner: string,
@@ -62,12 +62,14 @@ export async function savePage(
   path: string,
   content: string,
   sha: string | null,
+  uploadedPaths?: string[],
 ): Promise<SavePageResult> {
+  const body: SavePageRequest = { content, sha, uploadedPaths };
   return apiRequest<SavePageResponse>(
     `/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pages/${encodePath(path)}`,
     {
       method: 'PUT',
-      body: JSON.stringify({ content, sha }),
+      body: JSON.stringify(body),
     },
   );
 }

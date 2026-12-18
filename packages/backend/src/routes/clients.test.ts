@@ -683,3 +683,117 @@ describe('creation snapshot', () => {
     );
   });
 });
+
+describe('revoked access mutations (audit 2026-12-17, item 9)', () => {
+  let kv: KVNamespace;
+  let store: Map<string, { value: string }>;
+  let ctx: RouteContext;
+  let adminSession: string;
+
+  beforeEach(async () => {
+    ({ kv, store } = mockKv());
+    ctx = { env: makeEnv(kv) };
+    const sessions = new SessionManager(kv, KEY);
+    adminSession = await sessions.createSession(ADMIN_TOKEN, {
+      id: 1,
+      login: 'octocat',
+      name: null,
+      avatarUrl: null,
+    });
+  });
+
+  async function createAndRevoke(): Promise<string> {
+    const created = await data<{ access: { clientId: string } }>(
+      await clientsRoutes.handle(
+        '/',
+        makeRequest('POST', adminSession, {
+          repoOwner: 'octocat',
+          repoName: 'site',
+          label: 'ACME',
+        }),
+        ctx,
+      ),
+    );
+    const clientId = created.access.clientId;
+    const revoked = await clientsRoutes.handle(
+      `/${clientId}/revoke`,
+      makeRequest('POST', adminSession),
+      ctx,
+    );
+    expect(revoked.status).toBe(200);
+    return clientId;
+  }
+
+  it('reset-password on a revoked access answers 409 revoked, mints no password and writes no guard', async () => {
+    const clientId = await createAndRevoke();
+    const before = store.get(`client:${clientId}`)!.value;
+
+    const response = await clientsRoutes.handle(
+      `/${clientId}/reset-password`,
+      makeRequest('POST', adminSession),
+      ctx,
+    );
+
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as {
+      error?: { code: string };
+      data?: { password?: string };
+    };
+    expect(body.error?.code).toBe('revoked');
+    expect(body.data?.password).toBeUndefined();
+    // The stored record is untouched and no sessionsValidFrom guard was written.
+    expect(store.get(`client:${clientId}`)!.value).toBe(before);
+    expect([...store.keys()].some((key) => key.startsWith('client-sessions:'))).toBe(false);
+  });
+
+  it('language on a revoked access answers 409 revoked', async () => {
+    const clientId = await createAndRevoke();
+
+    const response = await clientsRoutes.handle(
+      `/${clientId}/language`,
+      makeRequest('POST', adminSession, { language: 'fr' }),
+      ctx,
+    );
+
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('revoked');
+  });
+
+  it('approval on a revoked access answers 409 revoked', async () => {
+    const clientId = await createAndRevoke();
+
+    const response = await clientsRoutes.handle(
+      `/${clientId}/approval`,
+      makeRequest('POST', adminSession, { requireApproval: true }),
+      ctx,
+    );
+
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('revoked');
+  });
+
+  it('a deleted access still answers 404, not 409', async () => {
+    const created = await data<{ access: { clientId: string } }>(
+      await clientsRoutes.handle(
+        '/',
+        makeRequest('POST', adminSession, {
+          repoOwner: 'octocat',
+          repoName: 'site',
+          label: 'ACME',
+        }),
+        ctx,
+      ),
+    );
+    const clientId = created.access.clientId;
+    await clientsRoutes.handle(`/${clientId}`, makeRequest('DELETE', adminSession), ctx);
+
+    const response = await clientsRoutes.handle(
+      `/${clientId}/language`,
+      makeRequest('POST', adminSession, { language: 'fr' }),
+      ctx,
+    );
+
+    expect(response.status).toBe(404);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('not_found');
+  });
+});

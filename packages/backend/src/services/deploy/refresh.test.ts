@@ -250,4 +250,67 @@ describe('runWithConnection refresh wiring', () => {
     ).rejects.toBe(original);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('retries with the stored token when a concurrent refresh already rotated it (audit 2026-12-17, item 12a)', async () => {
+    // A concurrent request refreshed the connection while this one was in
+    // flight: the store now holds token B / refresh R2, but this request
+    // still holds the stale record (token A / refresh R1). The platform
+    // 401s token A, and this request's own refresh fails — R1 was rotated
+    // away. The old code propagated the 401; the fix re-reads the store,
+    // sees a different token, and retries once with the fresh record.
+    const staleRecord = oauthRecord({ token: 'cf-token-a', refreshToken: 'cf-refresh-r1' });
+    await store.put(staleRecord);
+
+    // The concurrent refresh lands BEFORE this request's 401 handling.
+    await store.put({
+      ...staleRecord,
+      token: 'cf-token-b',
+      refreshToken: 'cf-refresh-r2',
+    });
+
+    // This request's own refresh attempt fails: R1 was rotated to R2.
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        return tokenResponse({ error: 'invalid_grant' }, 400);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    let calls = 0;
+    const result = await runWithConnection(env, store, staleRecord, async ({ cloudflare }) => {
+      calls += 1;
+      if (calls === 1) throw new PlatformError(401, null, 'unauthorized');
+      return `ok via ${cloudflare!.constructor.name}`;
+    });
+
+    expect(result).toBe('ok via CloudflarePagesClient');
+    expect(calls).toBe(2); // retried once with the fresh record
+  });
+
+  it('propagates the 401 when the stored token is unchanged after a failed refresh (audit 2026-12-17, item 12a)', async () => {
+    // No concurrent refresh happened: the store still holds the same token.
+    // A failed refresh must still propagate the original 401 (no spurious
+    // retry with the same doomed token).
+    const record = oauthRecord({ token: 'cf-token-a', refreshToken: 'cf-refresh-r1' });
+    await store.put(record);
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://dash.cloudflare.com/oauth2/token') {
+        return tokenResponse({ error: 'invalid_grant' }, 400);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const original = new PlatformError(401, null, 'original unauthorized');
+    let calls = 0;
+    await expect(
+      runWithConnection(env, store, record, async () => {
+        calls += 1;
+        throw original;
+      }),
+    ).rejects.toBe(original);
+    expect(calls).toBe(1); // no retry — the stored token is the same one that 401'd
+  });
 });

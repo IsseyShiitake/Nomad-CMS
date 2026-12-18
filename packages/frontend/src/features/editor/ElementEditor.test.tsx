@@ -21,6 +21,7 @@ const TEXT_ELEMENT: EditableElement = {
   tagName: 'p',
   textContent: 'Hello',
   src: null,
+  alt: null,
   containsMarkup: false,
   selector: 'p',
 };
@@ -31,6 +32,7 @@ const IMAGE_ELEMENT: EditableElement = {
   tagName: 'img',
   textContent: null,
   src: '/old.png',
+  alt: null,
   containsMarkup: false,
   selector: 'img',
 };
@@ -40,6 +42,7 @@ function makeCallbacks(): ElementEditorCallbacks {
     onEditText: vi.fn(),
     onReplaceImage: vi.fn(),
     onImageFile: vi.fn(),
+    onEditAlt: vi.fn(),
     onInsertAbove: vi.fn(),
     onInsertBelow: vi.fn(),
     onDelete: vi.fn(),
@@ -84,6 +87,7 @@ const MARKUP_ELEMENT: EditableElement = {
   tagName: 'p',
   textContent: 'Call +33 1 or write to a@b.fr.',
   src: null,
+  alt: null,
   containsMarkup: true,
   selector: 'p:nth-of-type(2)',
 };
@@ -126,7 +130,7 @@ describe('ElementEditor image elements', () => {
   it('keeps the src field as a single-line input', () => {
     renderElement(IMAGE_ELEMENT);
 
-    const field = screen.getByRole('textbox');
+    const field = screen.getByRole('textbox', { name: 'Image src' });
     expect(field.tagName).toBe('INPUT');
     expect((field as HTMLInputElement).value).toBe('/old.png');
   });
@@ -431,8 +435,29 @@ describe('ElementEditor picker writes page-relative paths (audit 2026-12-14, T8)
       </I18nProvider>,
     );
 
-    const field = screen.getByRole('textbox') as HTMLInputElement;
+    const field = screen.getByRole('textbox', { name: 'Image src' }) as HTMLInputElement;
     fireEvent.change(field, { target: { value: 'images/typed.png' } });
     expect(callbacks.onReplaceImage).toHaveBeenCalledWith('el--img', 'images/typed.png');
+  });
+
+  it('offers a labeled alternative-text input that forwards edits (accessibility)', () => {
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const alt = screen.getByRole('textbox', { name: 'Alternative text (accessibility)' });
+    fireEvent.change(alt, { target: { value: 'Studio portrait' } });
+    expect(callbacks.onEditAlt).toHaveBeenCalledWith('el--img', 'Studio portrait');
   });
 });

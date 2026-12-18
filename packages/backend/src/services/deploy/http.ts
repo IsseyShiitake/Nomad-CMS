@@ -74,12 +74,19 @@ export async function platformRequest<T>(
   }
 
   // Some platform endpoints (e.g. Vercel file upload) return 200 with an
-  // empty body — parse defensively.
+  // empty body — parse defensively. A 200 with NON-JSON body (a gateway or
+  // proxy answering with an HTML error page) is a platform failure like any
+  // other: shape it as a 502 PlatformError instead of a raw SyntaxError
+  // (audit 2026-12-14) — the same treatment file reads already got.
   const text = await response.text();
   if (!text) {
     return undefined as T;
   }
-  return JSON.parse(text) as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new PlatformError(502, null, 'non-JSON platform response');
+  }
 }
 
 /** Pulls a human-readable message out of a platform error body, best-effort. */

@@ -69,14 +69,24 @@ export const reviewRoutes = {
     // PR only surfaces if another access shares that repository.
     if (segments.length === 0 && request.method === 'GET') {
       const records = await store.list();
-      // One listing per distinct repository, not per access.
-      const repos = new Map<string, string>();
+      // One listing per distinct repository, not per access. The key is
+      // LOWER-CASED (audit 2026-12-17, item 12b): GitHub resolves
+      // owner/repo case-insensitively, so 'Octocat/Site' and 'octocat/site'
+      // are the same repository — keying by the raw spelling listed the
+      // same repo (and its PRs) once per case variant.
+      const repos = new Map<string, { owner: string; repo: string }>();
       for (const record of records) {
-        repos.set(`${record.repo.owner}/${record.repo.repo}`, record.repo.owner);
+        const key = `${record.repo.owner}/${record.repo.repo}`.toLowerCase();
+        if (!repos.has(key)) {
+          repos.set(key, { owner: record.repo.owner, repo: record.repo.repo });
+        }
       }
       const pulls: ReviewPullRequest[] = [];
-      for (const [fullName, owner] of repos) {
-        const repo = fullName.split('/')[1]!;
+      // Dedupe key set (audit 2026-12-17, item 12b): the same pull request
+      // must never appear twice in the queue, whatever spelling of the
+      // repository produced it.
+      const seen = new Set<string>();
+      for (const { owner, repo } of repos.values()) {
         let open: GitHubPullRequest[];
         try {
           open = await client.listOpenPullRequests(owner, repo);
@@ -85,6 +95,9 @@ export const reviewRoutes = {
         }
         for (const pr of open) {
           if (!pr.head.ref.startsWith('cms/')) continue;
+          const dedupeKey = `${owner}/${repo}#${pr.number}`.toLowerCase();
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
           const clientId = pr.head.ref.slice('cms/'.length);
           const record = records.find((entry) => entry.clientId === clientId) ?? null;
           pulls.push({

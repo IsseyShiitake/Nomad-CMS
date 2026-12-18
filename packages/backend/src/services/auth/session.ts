@@ -10,8 +10,9 @@
  * encrypted at rest by Cloudflare, but anyone with read access to the
  * namespace (a leaked wrangler token, a sibling Worker) could otherwise
  * recover plaintext tokens — encryption closes that gap. A random 12-byte
- * IV is prepended to each ciphertext. Sessions expire after 7 days
- * (refreshed on access for sliding renewal).
+ * IV is prepended to each ciphertext. Sessions expire after 400 days
+ * (the browser cookie ceiling, RFC 6265bis; refreshed on access for
+ * sliding renewal).
  *
  * Sessions carry a `kind` ('admin' | 'client') and an optional `repoLock`.
  * Client sessions are created from client credentials and locked to exactly

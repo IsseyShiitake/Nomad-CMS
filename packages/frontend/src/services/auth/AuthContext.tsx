@@ -40,8 +40,10 @@ export interface AuthContextValue {
   /** The repository a client session is locked to (null for admin). */
   repoLock: RepoRef | null;
 
-  /** Redirects the browser to GitHub's OAuth authorization page. */
-  login: () => void;
+  /** Redirects the browser to GitHub's OAuth authorization page. Async:
+   * the authorization URL is fetched from the backend first, so callers
+   * must handle rejection (useGithubLogin does it for button sites). */
+  login: () => Promise<void>;
 
   /** Signs in a client with access ID + password. Throws ApiClientError. */
   loginClient: (clientId: string, password: string) => Promise<void>;
@@ -183,4 +185,23 @@ export function useAuth(): AuthContextValue {
     throw new Error('useAuth must be used within an AuthProvider');
   }
   return context;
+}
+
+/**
+ * GitHub sign-in action for plain buttons (audit 2026-12-14): `login` is
+ * async, and passing it raw to `onClick` left a rejected promise unhandled
+ * with nothing on screen — a backend outage made the sign-in buttons do
+ * nothing. The handler catches the rejection and surfaces the
+ * reachable-server message.
+ */
+export function useGithubLogin(
+  login: () => Promise<void>,
+): { loginError: string | null; handleLogin: () => void } {
+  const { m } = useI18n();
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const handleLogin = useCallback(() => {
+    setLoginError(null);
+    login().catch(() => setLoginError(m.login.serverUnreachable));
+  }, [login, m]);
+  return { loginError, handleLogin };
 }

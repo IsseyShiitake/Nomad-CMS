@@ -28,7 +28,6 @@ vi.mock('@/api', () => ({
   getPage: vi.fn(),
   savePage: vi.fn(),
   getSession: vi.fn(),
-  getRepository: vi.fn().mockRejectedValue(new Error('not available in tests')),
   logout: vi.fn(),
   setUnauthorizedHandler: vi.fn(),
 }));

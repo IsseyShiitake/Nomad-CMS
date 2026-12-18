@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'r
 import { Link, useNavigate } from 'react-router';
 import type { Repository } from '@cms/shared';
 import { listDeployProjects, listRepositories } from '@/api';
-import { useAuth } from '@/services/auth';
+import { useAuth, useGithubLogin } from '@/services/auth';
 import { fmt, useI18n } from '@/i18n';
 import { ErrorBanner } from '@/ui/components/ErrorBanner';
 import { Spinner } from '@/ui/components/Spinner';
@@ -22,6 +22,7 @@ type VisibilityFilter = 'all' | 'public' | 'private';
 export function RepositoriesPage() {
   const { m } = useI18n();
   const { isAuthenticated, isLoading: authLoading, login } = useAuth();
+  const { loginError, handleLogin } = useGithubLogin(login);
   const navigate = useNavigate();
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -43,6 +44,9 @@ export function RepositoriesPage() {
     }
 
     setIsLoading(true);
+    // A successful refresh must not leave the previous failure on screen
+    // (audit 2026-12-14): the banner is cleared when the load starts.
+    setError(null);
     try {
       // Repositories and platform projects are independent — fetch both at
       // once (the projects lookup is best-effort on top of the settled
@@ -105,11 +109,16 @@ export function RepositoriesPage() {
   if (!isAuthenticated) {
     return (
       <section className="auth-card">
-        <h2>{m.auth.signInToStartTitle}</h2>
-        <p>{m.auth.signInToStartBody}</p>
-        <button type="button" className="btn btn--primary" onClick={login}>
+        <h2>{m.auth.signInToBrowseTitle}</h2>
+        <p>{m.auth.signInToBrowseBody}</p>
+        <button type="button" className="btn btn--primary" onClick={handleLogin}>
           {m.header.signInGithub}
         </button>
+        {loginError && (
+          <p className="auth-card__error" role="alert">
+            {loginError}
+          </p>
+        )}
         <Link className="auth-card__client-link" to="/login">
           {m.auth.clientLink}
         </Link>
@@ -130,7 +139,9 @@ export function RepositoriesPage() {
           <h2 className="repositories__title">
             {m.repositories.title}
             <span className="repositories__count">
-              {fmt(m.repositories.count, { count: String(visibleRepositories.length) })}
+              {visibleRepositories.length === 1
+                ? m.repositories.countOne
+                : fmt(m.repositories.count, { count: String(visibleRepositories.length) })}
             </span>
           </h2>
           <p className="repositories__subtitle">{m.repositories.selectGuide}</p>

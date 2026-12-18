@@ -24,7 +24,10 @@ export default {
       if (url.pathname.startsWith('/api')) {
         return await handleApiRequest(url.pathname, request, env);
       }
-      return env.ASSETS.fetch(request);
+      // `await` (audit 2026-12-17, item 12d): without it a rejected assets
+      // fetch escapes this try/catch as an unhandled rejection instead of
+      // answering the JSON error envelope below.
+      return await env.ASSETS.fetch(request);
     } catch (error) {
       // Safety net: an unexpected exception must still answer with the
       // JSON error envelope the frontend expects, not the runtime's

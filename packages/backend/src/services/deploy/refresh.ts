@@ -80,8 +80,11 @@ export async function refreshConnection(
  * `run` receives the client built from the (possibly refreshed) record.
  * When the call rejects with a PlatformError 401/403 and the connection is
  * refreshable, the token is refreshed and the call retried exactly once;
- * the retry's result (or error) is what the caller sees. Every other error
- * propagates unchanged.
+ * the retry's result (or error) is what the caller sees. When that refresh
+ * itself fails, the store is re-read once: a concurrent request may already
+ * have rotated the pair (audit 2026-12-17, item 12a), and a different
+ * stored token earns one more retry with the fresh record. Every other
+ * error propagates unchanged.
  */
 export async function runWithConnection<T>(
   env: Env,
@@ -118,7 +121,16 @@ export async function runWithConnection<T>(
     // here surfaces the ORIGINAL 401 so the existing tokenInvalid marking
     // and error mapping in the routes keep working unchanged.
     const refreshed = await refreshConnection(env, store, current).catch(() => null);
-    if (!refreshed) throw error;
-    return run(clientFor(refreshed));
+    if (refreshed) return run(clientFor(refreshed));
+    // Audit 2026-12-17, item 12a: the refresh failed — but a CONCURRENT
+    // request may already have refreshed and stored a new pair (this
+    // request's refresh token was rotated away, which is exactly why the
+    // refresh failed). Re-read the store; if the token moved on, retry
+    // once with the fresh record before propagating the original 401.
+    const stored = await store.get(current.owner, current.platform).catch(() => null);
+    if (stored && stored.token !== current.token) {
+      return run(clientFor(stored));
+    }
+    throw error;
   }
 }

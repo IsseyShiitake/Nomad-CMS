@@ -124,7 +124,7 @@ Now you have a real static site with one page you can edit with the CMS.
    - **Homepage URL:** `http://localhost:5173`
    - **Authorization callback URL:** `http://localhost:5173/auth/callback`
 4. Click **Register application**.
-5. On the next page, you'll see the **Client ID** — copy it somewhere safe. This value is **public** (you'll set it as the backend's `GITHUB_CLIENT_ID` variable in step 6.3).
+5. On the next page, you'll see the **Client ID** — copy it somewhere safe. This value is **public** (you'll set it as the backend's `GITHUB_CLIENT_ID` variable in step 6.2's `.dev.vars`).
 6. Click **Generate a new client secret**, then copy the secret. This value is **private** — never share it and never commit it to a repository.
 
 > **Why these URLs?** During development, the CMS runs on your computer at `localhost:5173`. The "callback" is the page GitHub redirects your browser to after you approve the login.
@@ -169,7 +169,7 @@ Create a file called `.dev.vars` in the `packages/backend` folder:
 cp packages/backend/.dev.vars.example packages/backend/.dev.vars
 ```
 
-Open `packages/backend/.dev.vars` and set your GitHub client secret and a session encryption key:
+Open `packages/backend/.dev.vars` and set your GitHub client secret, a session encryption key, and your LOCAL OAuth overrides:
 
 ```dotenv
 # GitHub OAuth client secret. SECRET.
@@ -178,25 +178,29 @@ GITHUB_CLIENT_SECRET=your_client_secret_here
 # AES-256 key encrypting session data at rest. SECRET.
 # Generate one with:  openssl rand -base64 32
 SESSION_ENCRYPTION_KEY=your_generated_key_here
+
+# Local OAuth overrides — dev only.
+# NEVER put these in wrangler.toml: that file ships with a deploy, and a
+# localhost redirect URI in production would break OAuth sign-in.
+# wrangler dev layers .dev.vars over the [vars]; a deploy ignores this file.
+GITHUB_CLIENT_ID=your_local_app_client_id
+GITHUB_REDIRECT_URI=http://localhost:5173/auth/callback
+
+# Optional: the GitHub login pinned as operator for local development.
+# Empty/absent = the first GitHub login claims the slot (write-once in KV).
+# OPERATOR_LOGIN=your-github-login
 ```
 
 > - Replace `your_client_secret_here` with the secret from step 5.2.
-> - For `SESSION_ENCRYPTION_KEY`, run `openssl rand -base64 32` in your terminal and paste the output. The CMS encrypts GitHub tokens with this key, so it is required.
+> - For `SESSION_ENCRYPTION_KEY`, run `openssl rand -base64 32` in your terminal and paste the output. The CMS encrypts GitHub tokens with this key. The release installer sets a generated key automatically; set by hand it is optional — without it the Worker generates one and stores it in the same KV namespace, which gives no protection against someone who can read that namespace.
 
-### Step 6.3 — Set the backend's public variables
+### Step 6.3 — Leave `wrangler.toml`'s production values alone
 
-Open `packages/backend/wrangler.toml` and check these lines in the `[vars]` section (the checked-in file carries the production values, e.g. `https://nomad-cms.isseyshiitake.workers.dev/auth/callback`; for local development set them to your own app's values):
+The checked-in `packages/backend/wrangler.toml` `[vars]` carry the production values (client id, redirect URIs, operator login). **Do not edit them for local development** — a later deploy would ship a Worker that redirects OAuth to `localhost`. The local overrides live in `.dev.vars` (step 6.2): `wrangler dev` layers that file over the `[vars]`, and a deploy ignores it.
 
-```toml
-[vars]
-GITHUB_CLIENT_ID = "YOUR_CLIENT_ID"
-GITHUB_REDIRECT_URI = "http://localhost:5173/auth/callback"
-OPERATOR_LOGIN = "your-github-username"
-```
+Set `GITHUB_CLIENT_ID` to your Client ID from step 5.2 **in `.dev.vars` (step 6.2)**, with `GITHUB_REDIRECT_URI=http://localhost:5173/auth/callback` beside it — those two lines ARE the local development setup. `wrangler.toml` keeps its production values untouched.
 
-Set `GITHUB_CLIENT_ID` to your Client ID from step 5.2, and leave the redirect URI as `http://localhost:5173/auth/callback` for local development.
-
-**`OPERATOR_LOGIN` matters:** the CMS pins ONE GitHub login as the operator (admin). Set it to your own username BEFORE your first sign-in — every other GitHub login is rejected with `403 instance_locked`. If you leave it empty, the first login claims the slot (write-once). The checked-in file pins the project owner's login; replace it with yours.
+**`OPERATOR_LOGIN` matters:** the CMS pins ONE GitHub login as the operator (admin). Set it to your own username BEFORE your first sign-in — every other GitHub login is rejected with `403 instance_locked`. If you leave it empty, the first login claims the slot (write-once). For local development, uncomment the `OPERATOR_LOGIN` line in `.dev.vars` (step 6.2) and put your username there; leave the checked-in `wrangler.toml` alone — the release installer writes the production operator into it when you deploy.
 
 > **Where does the Client ID live?** Only in the backend. The Worker uses the Client ID **and** the secret to build the GitHub sign-in URL and exchange the authorization code for a GitHub access token. The frontend never sees either — it just asks the Worker for the sign-in URL (`GET /api/auth/authorize`) and redirects your browser there.
 
@@ -307,7 +311,7 @@ Here are the commands you'll use most often, all run from the `cms` folder:
 
 ### "Sign in with GitHub" does nothing, or I get an error about a redirect URI
 
-- Make sure the redirect URI in GitHub's OAuth app settings matches `GITHUB_REDIRECT_URI` in `packages/backend/wrangler.toml` **exactly** (including `http://` and the port).
+- Make sure the redirect URI in GitHub's OAuth app settings matches `GITHUB_REDIRECT_URI` **exactly** (including `http://` and the port) — the local value in `packages/backend/.dev.vars` for development, the production value in `packages/backend/wrangler.toml` for a deploy.
 - After changing `wrangler.toml` or `.dev.vars`, **restart** the backend dev server (stop it with `Ctrl + C`, then run `npm run dev:backend` again).
 
 ### The page lists "No repositories found"

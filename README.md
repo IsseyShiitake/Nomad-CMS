@@ -22,7 +22,7 @@ A lightweight CMS for editing static HTML websites stored in GitHub repositories
 - **HTML page discovery** — find all HTML files in a repository.
 - **DOM-based HTML scanner** — detect editable elements (h1, h2, p, img, `data-editable`).
 - **In-browser editor** — edit text, replace images, delete/insert elements with a live preview.
-- **Harmony on insert** — new elements adopt the classes and image sizing of the siblings they join, so additions match the site's design (the site's own CSS stays the design authority).
+- **Harmony on insert** — new elements adopt the classes of the siblings they join (and an inserted image adopts their `loading`/`decoding` hints — not their `width`/`height`, which described the old photo), so additions match the site's design (the site's own CSS stays the design authority).
 - **Save guards** — the editor refuses to commit a picture that was never uploaded or starter text like "New p".
 - **Save & commit** — commit changes back to GitHub with a clear message.
 - **Image upload** — upload local images and reference them in your pages.
@@ -88,6 +88,14 @@ Every slot in `wrangler.toml` is commented. `docs/deployment.md` covers the same
 Your `wrangler.toml` is your file — it holds your Worker name, KV ids, and client id, and releases never overwrite it (keep the folder; back it up). To update the CMS: download the new `nomad-cms.worker.js` from the Releases page, replace the old one in your bundle folder, and run `npx wrangler deploy`. All data — sessions, client accesses, platform connections — lives in your KV namespace and survives updates.
 
 The bundle's `wrangler.toml` also carries a daily `[triggers]` cron (04:17 UTC) that rotates GitHub grants nearing expiry, so a dormant login never loses its token. It ships with the template — no extra step is needed; just keep the `[triggers]` block when you edit the file.
+
+### After updating to the 2026-12-14 audit-fix release
+
+- **Everyone signs in again once.** Session records are now stored under hashed KV keys; sessions issued before the deploy are invalid. Old and new keys look alike by name (`session:` followed by 64 hex characters), so a purge removes **every** session — run it right after the new Worker is live and before anyone signs in again (later, it signs people out once more). From `packages/backend`: `npx wrangler kv key list --namespace-id <sessions namespace id> --prefix "session:"`, then `npx wrangler kv bulk-delete <file with those keys> --namespace-id <sessions namespace id>`.
+- **Photos over 1 MiB are shrunk in your browser at save time.** The Worker cannot compress anything on the Free plan, so the browser now re-encodes oversize photos (JPEG stays JPEG; other formats become WebP or PNG; EXIF including GPS is stripped). GIFs over the cap are refused — shrinking would drop the animation. The repository keeps the web-sized image; your original file is never uploaded.
+- **Photo paths in pages are now relative to the page's folder.** A photo on `blog/post.html` is written `../images/…` so it resolves in the browser. Photos already saved with root-relative paths on sub-folder pages are **not** migrated — re-pick them in the editor once.
+- **Local development needs `localhost` or `127.0.0.1`.** The session cookie is a `__Host-` cookie and always `Secure`; browsers only keep it over plain http on those two hosts.
+- **The single-file bundle now registers a daily cron** (grant keep-alive). New installs get it from the template; keep the `[triggers]` block when you edit `wrangler.toml`.
 
 ## Troubleshooting
 
@@ -213,7 +221,7 @@ This project is a **monorepo** with three packages:
 - `single/` — embedded-asset serving for the single-file build
 - `env.ts` — typed Worker environment
 - `core/` — HTTP helpers, security headers, rate limiting
-- `routes/` — API route modules (auth, repositories, deploy, preview, clients)
+- `routes/` — API route modules (auth, repositories, clients, deploy, review, vercelDirect, preview)
 - `services/auth/` — OAuth code exchange + session manager
 - `services/github/` — GitHub API client
 - `services/deploy/` — Cloudflare Pages & Vercel clients, connection store, direct-storage adapter
