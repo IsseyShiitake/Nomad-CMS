@@ -45,7 +45,13 @@ export async function shrinkOversizeImage(file: File): Promise<File> {
   try {
     source = await createImageBitmap(file, { imageOrientation: 'from-image' });
   } catch {
-    throw new Error('image_unreadable');
+    // Safari 15 and Firefox 93-110 reject the `from-image` value itself, so
+    // retry without it: a wrongly rotated photo beats a refused one.
+    try {
+      source = await createImageBitmap(file);
+    } catch {
+      throw new Error('image_unreadable');
+    }
   }
   try {
     // JPEG keeps its format (the input is already in it); anything else

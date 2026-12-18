@@ -102,6 +102,25 @@ describe('shrinkOversizeImage (audit follow-up, D9)', () => {
     expect(createImageBitmap).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
   });
 
+  it('decodes without the orientation option when the browser rejects that value', async () => {
+    // Safari 15 and Firefox 93-110 know the option but not `from-image`, and
+    // reject the whole call on the invalid value.
+    stubCanvasApi([new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' })]);
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async (_file: Blob, options?: unknown) => {
+        if (options) throw new TypeError('not a valid enum value of type ImageOrientation');
+        return { width: 4000, height: 3000, close: vi.fn() } as unknown as ImageBitmap;
+      }),
+    );
+    const file = new File([new Uint8Array(3 * MB)], 'photo.jpg', { type: 'image/jpeg' });
+
+    const shrunk = await shrinkOversizeImage(file);
+
+    expect(shrunk.size).toBeLessThanOrEqual(MAX_IMAGE_BYTES);
+    expect(createImageBitmap).toHaveBeenLastCalledWith(file);
+  });
+
   it('passes a file at or under the cap through untouched', async () => {
     // No stubs: a pass-through must never touch the canvas or the decoder.
     const atCap = new File([new Uint8Array(MB)], 'photo.jpg', { type: 'image/jpeg' });
