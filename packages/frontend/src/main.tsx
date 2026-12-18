@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { ErrorBoundary, LocalizedErrorBoundary } from './ui/components/ErrorBoundary';
 import { I18nProvider } from './i18n';
+import { reloadOnPreloadError } from './services/reloadOnPreloadError';
 import { ThemeProvider } from './services/theme';
 import './styles/global.css';
 
@@ -15,6 +16,8 @@ import './styles/global.css';
  * provider-level crashes; everything under I18nProvider crashes into the
  * translated one.
  */
+reloadOnPreloadError();
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
