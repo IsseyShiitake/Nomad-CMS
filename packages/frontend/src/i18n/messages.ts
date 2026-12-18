@@ -151,6 +151,8 @@ export interface Messages {
     noFileSelected: string;
     imageTooLarge: string;
     imageTypeRejected: string;
+    imageShrunk: string;
+    imageUnreadable: string;
     textPlaceholder: string;
     deleteTitle: string;
     deleteMessage: string;
@@ -459,6 +461,8 @@ export const en: Messages = {
     noFileSelected: 'No file selected',
     imageTooLarge: 'Image must be 1 MiB or smaller.',
     imageTypeRejected: 'Images must be png, jpg, jpeg, gif, webp, or avif files.',
+    imageShrunk: 'Photo shrunk from {from} to {to}.',
+    imageUnreadable: 'This photo could not be read as an image. Try a JPG or PNG export.',
     textPlaceholder: '{tag} text',
     deleteTitle: 'Delete element',
     deleteMessage:
@@ -823,6 +827,8 @@ export const fr: Messages = {
     noFileSelected: 'Aucun fichier sélectionné',
     imageTooLarge: 'L’image doit peser 1 Mio maximum.',
     imageTypeRejected: 'Les images doivent être des fichiers png, jpg, jpeg, gif, webp ou avif.',
+    imageShrunk: 'Photo réduite de {from} à {to}.',
+    imageUnreadable: "Cette photo n'a pas pu être lue comme image. Essayez un export JPG ou PNG.",
     textPlaceholder: 'Texte {tag}',
     deleteTitle: "Supprimer l'élément",
     deleteMessage:

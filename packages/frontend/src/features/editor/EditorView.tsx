@@ -60,6 +60,7 @@ export function describeSaveError(code: string | null, m: Messages): string | nu
   if (code === 'merge_conflict') return m.editor.modifiedElsewhere;
   if (code === 'review_closed') return m.editor.reviewClosed;
   if (code === 'rate_limited') return m.editor.saveRateLimited;
+  if (code === 'image_unreadable') return m.editor.imageUnreadable;
   if (code === 'placeholder_image') return m.editor.placeholderImageBlocked;
   if (code === 'placeholder_text') return m.editor.placeholderTextBlocked;
   if (code === 'image_src_missing') return m.editor.imageSrcMissing;
@@ -86,6 +87,18 @@ export function resolveClickedElementId(target: EventTarget | null): string | nu
   );
 }
 
+const BYTES_PER_MB = 1024 * 1024;
+
+/** Formats a byte count as a one-decimal size in the app locale ("3.0 MB" /
+ * "3,0 Mo") for the save-time shrink note. */
+export function formatShrunkSize(bytes: number, locale: 'en' | 'fr'): string {
+  const value = (bytes / BYTES_PER_MB).toLocaleString(locale === 'fr' ? 'fr-FR' : 'en-GB', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+  return `${value} ${locale === 'fr' ? 'Mo' : 'MB'}`;
+}
+
 /**
  * Shared editor view used by both the admin editor route and the client
  * workspace. Loads the selected page's HTML through the backend proxy,
@@ -109,7 +122,7 @@ export function EditorView({
   /** Label for the page-list link in the breadcrumb. */
   backLabel: string;
 }) {
-  const { m } = useI18n();
+  const { m, locale } = useI18n();
   const { isAuthenticated, isLoading: authLoading, isAdmin, login, session } = useAuth();
 
   // Auto-publish: after a successful save, trigger production deployments on
@@ -201,6 +214,8 @@ export function EditorView({
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  // Shrink note (D9): localized sizes of the photo the last save shrunk.
+  const [shrinkNote, setShrinkNote] = useState<{ from: string; to: string } | null>(null);
   const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -443,9 +458,17 @@ export function EditorView({
   const performSave = useCallback(async () => {
     if (!controller || controller.isSaving || !controller.isDirty) return;
     setMessage(null);
+    setShrinkNote(null);
     setIsSaving(true);
     await controller.save();
     syncFromController();
+    const note = controller.imageShrunkNote;
+    if (note) {
+      setShrinkNote({
+        from: formatShrunkSize(note.fromBytes, locale),
+        to: formatShrunkSize(note.toBytes, locale),
+      });
+    }
     if (!controller.saveError) {
       if (controller.pendingApprovalUrl) {
         setMessage(messagesRef.current.editor.submittedForApproval);
@@ -454,7 +477,7 @@ export function EditorView({
         void autoPublish();
       }
     }
-  }, [controller, syncFromController, autoPublish]);
+  }, [controller, syncFromController, autoPublish, locale]);
 
   /** Save entry point: asks for confirmation when edits would strip links. */
   const handleSave = useCallback(() => {
@@ -545,6 +568,11 @@ export function EditorView({
         <Link to={backTo}>{backLabel}</Link> / {owner}/{repo} / {path}
       </p>
       {message && <p className="page-status editor-page__message">{message}</p>}
+      {shrinkNote && (
+        <p className="page-status editor-page__message">
+          {fmt(m.editor.imageShrunk, { from: shrinkNote.from, to: shrinkNote.to })}
+        </p>
+      )}
       {loadError && <ErrorBanner onDismiss={() => setLoadError(null)}>{loadError}</ErrorBanner>}
       {session?.reviewRequired && !pendingApprovalUrl && (
         <p className="page-status editor-page__message">{m.editor.reviewModeBanner}</p>

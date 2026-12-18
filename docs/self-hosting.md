@@ -245,9 +245,11 @@ host silently drops the cookie and no login survives a page load.
 **What does the free tier allow?** For personal use, the Workers free
 plan's daily request allowance and KV free tier are comfortably above what
 one operator and a few clients generate. One real Free-plan constraint is
-CPU per request (~10 ms): photo uploads are capped at 1 MiB
-(`MAX_IMAGE_BYTES` in `packages/shared/src/path.ts`) so encoding never
-blows the budget; raise that constant and rebuild on a Paid plan if you
+CPU per request (~10 ms): photos over 1 MiB
+(`MAX_IMAGE_BYTES` in `packages/shared/src/path.ts`) are shrunk in the
+editor's browser at save time, so the Worker never spends its CPU budget
+on encoding (GIFs over the cap are refused — shrinking would drop the
+animation); raise that constant and rebuild on a Paid plan if you
 need larger photos. HTML pages keep their 10 MiB limit. See the README
 FAQ for the short version.
 

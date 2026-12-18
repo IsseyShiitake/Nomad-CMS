@@ -95,6 +95,7 @@ For every task:
 | D6 | The large-repository tree limit (`repo_too_large`) stays as it is. | — (out of scope) |
 | D7 | Photo uploads are limited to **1 MiB** (Free-plan CPU budget, evidence in Task 1); HTML pages keep their 10 MiB limit. No override knob this round. | `MAX_IMAGE_BYTES` = 10 MiB |
 | D8 | The first run covers Stage 1 + Stage 2 only; it stops at Gate G2. | — |
+| D9 | Oversize photos are shrunk in the browser at save time; `MAX_IMAGE_BYTES` stays 1 MiB. | Out-of-scope line 132 (the human partner moved the boundary, 2026-12-15) |
 
 If code makes a decision impossible, stop and report — do not substitute your own.
 
@@ -130,6 +131,14 @@ Failure modes the fixes imply; each is pinned to tests in the owning task.
 - Vercel-direct saves relying on sha-less manifest entries (needs a live Vercel check).
 - A global anonymous rate limit on public routes (a Cloudflare WAF rule is the right layer).
 - Client-side image compression; migrating photos already saved with root-relative paths.
+
+  > **Revision 2026-12-15 (the human partner moved this boundary — supersedes
+  > the scope line above; the superseded text stays verbatim for the
+  > record).** Client-side image compression has moved INTO scope as
+  > Task 21 (Stage 3) under decision **D9**: oversize photos are shrunk in
+  > the browser at save time; `MAX_IMAGE_BYTES` stays 1 MiB. The rest of the
+  > line stands unchanged: migrating photos already saved with
+  > root-relative paths remains out of scope.
 - Merging, pushing, deploying, and purging production KV (operator notes in the last section).
 
 ## Stages and gates
@@ -909,6 +918,62 @@ for the single-file entry).
 
 ## Stage 3 — should-fix remainder (on "continue" only)
 
+### Task 21: Oversize photos are shrunk in the browser at save time (D9)
+
+**Added 2026-12-15 from the human partner's brief; it runs before Task 15.**
+
+**Files:**
+- Create: `packages/frontend/src/services/images/shrink.ts` (+ `shrink.test.ts`)
+- Modify: `packages/frontend/src/services/images/index.ts` (`ApiImageManager.uploadImage` —
+  the app's only upload path; the hook lives here, before `apiUploadImage`),
+  `packages/frontend/src/features/editor/ElementEditor.tsx` (pick-time gate),
+  `packages/frontend/src/services/editorState/index.ts` (save phase 1 note),
+  `packages/frontend/src/features/editor/EditorView.tsx` (`describeSaveError`,
+  note rendering), `packages/frontend/src/i18n/messages.ts`
+- Docs: `README.md` (FAQ), `docs/self-hosting.md`
+
+**Required behavior.**
+1. Only a file over `MAX_IMAGE_BYTES` is shrunk; at or under the cap the same File
+   instance passes through untouched — no re-encode, no quality loss.
+2. Decode with `createImageBitmap(file)` (EXIF orientation applied, EXIF/GPS dropped).
+   Missing `createImageBitmap` or a failed decode → fail with `image_unreadable`.
+3. Ladder: long edge 2000 → 1000 → 640 px, never below 640; draw onto a canvas with
+   `imageSmoothingQuality = 'high'`, fill white first for JPEG output; encode at
+   quality 0.8; take the first rung whose output is ≤ `MAX_IMAGE_BYTES`. Nothing fits
+   at the floor → the existing too-large error (`file_too_large`).
+4. Format rule: input `image/jpeg` → request `image/jpeg`; anything else → request
+   `image/webp`; if the returned blob's type is not `image/webp`, accept what the
+   browser returned (Safari silently falls back to PNG). Extension from the returned
+   blob (`.jpg`/`.webp`/`.png`), `new File([blob], <basename>.<ext>, { type: blob.type })`.
+5. Pick-time gate: stop refusing oversize files EXCEPT GIFs over the cap (a re-encode
+   would silently drop the animation). The extension allowlist check stays exactly as
+   it is (the SVG ban depends on it).
+6. Tell the person: in save phase 1, a committed asset smaller than its queued file
+   records a note on the controller (`imageShrunkNote`); `EditorView` renders
+   `editor.imageShrunk` ("Photo shrunk from {from} to {to}." / "Photo réduite de
+   {from} à {to}.") with one-decimal sizes in the app locale. `image_unreadable` is
+   localized in `describeSaveError` (EN/FR, `review_closed` precedent).
+
+**Still refused:** GIFs over the cap (pick time); files the browser cannot decode
+(for example a HEIC named `.jpg`); an image that still does not fit at the 640 px floor.
+
+**Named limits (ledger):** an animated WebP/AVIF over the cap is flattened to a still;
+EXIF is stripped; the repository stores the web-sized image, not the original.
+
+**Tests (write first, watch them fail).**
+- `shrink.test.ts` — over-cap file shrunk under the cap with the extension from the
+  returned blob; at/under-cap file passed through as the same instance; Safari-style
+  PNG fallback yields a `.png` name; undecodable file → `image_unreadable`;
+  ladder stops at 640 px with `file_too_large`.
+- `ElementEditor.test.tsx` — an oversize JPEG is queued (`onImageFile` called); an
+  oversize GIF is refused with `imageTooLarge` (changed D7 assertion — ledgered).
+- `editorState.test.ts` — the shrink note with a fake manager returning a smaller size.
+- The backend is untouched: no backend test changes, no `packages/shared` change.
+
+**Commit:** `feat(images): shrink oversize photos in the browser at save time`
+
+---
+
 ### Task 15: The whole-file rewrite fallback (case T6)
 
 **Files:** `packages/frontend/src/services/htmlParser/parser.ts:426-507` (the fallback
@@ -1051,7 +1116,8 @@ f. **Smaller drift.** `.github/workflows/ci.yml:34-37` (the size comment: ~687 K
    naming the statements that no longer hold.
 g. **Upgrade notes**, written for an operator (README "Updating your instance" or the
    self-hosting guide): after this release everyone signs in again once, and old session keys
-   should be purged (give the commands); photos are limited to 1 MiB on the Free plan; photo
+   should be purged (give the commands); photos over 1 MiB are shrunk in the browser at save
+   time (the 1 MiB cap stays for the Free plan, D9; GIFs over the cap are refused); photo
    paths are now relative to the page (existing root-relative photos on sub-folder pages are
    not migrated); local development needs `localhost` or `127.0.0.1`; the single-file bundle
    now registers a daily cron.
