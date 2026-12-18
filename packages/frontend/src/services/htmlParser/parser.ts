@@ -7,10 +7,21 @@
  * Source fidelity: the original HTML string is the source of truth. Edits
  * patch only the targeted element's serialized markup inside that string
  * (surgical replacement), so a no-op save round-trips to the exact bytes the
- * page was loaded with, and a text/src edit changes only that element. The
- * full-document re-serialization path is a fallback used only when the
- * element's markup is malformed or duplicated (so it cannot be located
- * unambiguously in the source). The doctype is preserved in the fallback.
+ * page was loaded with, and a text/src edit changes only that element. Every
+ * committed splice — surgical edit, delete, insert-above/below, and the
+ * tolerant patch — is PROVEN before it is committed (final fix
+ * 2026-12-15): the candidate must re-parse to exactly the edited document
+ * (doctype, Document-level comments, whole documentElement serialization)
+ * and keep every byte outside the real `<html>…</html>` verbatim, because a
+ * spelled-once needle can belong to a content-identical twin written in a
+ * different attribute form. When no candidate is provable, a TOLERANT
+ * matcher locates the element by tag + decoded attribute set and patches
+ * only its span (T6, same proof); the whole-document re-serialization path
+ * is the last resort for anything still not provable, and it is lossless
+ * outside the document element: the source's doctype and everything before
+ * the real `<html` and after the real `</html>` — comments containing those
+ * strings included — are
+ * kept verbatim.
  */
 
 import {
@@ -24,9 +35,9 @@ import { CMS_PLACEHOLDER_IMAGE_SRC } from '@cms/shared';
 /** A single editable element within a page. */
 export interface EditableElement {
   /**
-   * Stable identifier for the element within the document: the selector,
-   * which shifts when structural edits (insert/delete) renumber siblings.
-   * Remains the lookup key for EditOperation.elementId.
+   * The element's selector — the lookup key for EditOperation.elementId.
+   * NOT a stable identity: it shifts whenever an insert or delete before
+   * the element renumbers its siblings. The stable key is `uid` below.
    */
   id: string;
 
@@ -48,6 +59,9 @@ export interface EditableElement {
 
   /** Source attribute, for images. */
   src: string | null;
+
+  /** Alternative text, for images (accessibility, audit 2026-12-14). */
+  alt: string | null;
 
   /**
    * True when the element has element children that a text edit would
@@ -89,7 +103,7 @@ export interface EditOperation {
   elementId: string;
 
   /** What to change. */
-  type: 'edit-text' | 'replace-image' | 'delete' | 'insert-above' | 'insert-below';
+  type: 'edit-text' | 'replace-image' | 'edit-alt' | 'delete' | 'insert-above' | 'insert-below';
 
   /** New text for edit-text; new src for replace-image. */
   value: string | null;
@@ -148,8 +162,12 @@ function hasFlattenableChildren(element: Element): boolean {
  * behavior attributes (id, data-*, aria-*, style, handlers) are never copied.
  */
 const ADOPTED_ATTRIBUTES = ['class'];
-/** Extra attributes an inserted <img> copies from its template sibling. */
-const ADOPTED_IMAGE_ATTRIBUTES = ['width', 'height', 'loading', 'decoding'];
+/** Extra attributes an inserted <img> copies from its template sibling.
+ * width/height are deliberately NOT copied (audit 2026-12-17): they
+ * described the OLD photo's dimensions, and a different image has its own
+ * aspect ratio — copying them distorts or letterboxes the new one. Only
+ * the loading/decoding hints transfer. */
+const ADOPTED_IMAGE_ATTRIBUTES = ['loading', 'decoding'];
 
 /**
  * The adoption template for a newly created element: the nearest element
@@ -206,6 +224,31 @@ function applySiblingTemplate(created: Element, template: Element): void {
  * variants (2^3 = 8 combinations maximum) and falls through to the fallback.
  */
 const MAX_BARE_ATTRIBUTES = 3;
+
+/**
+ * Empty-valued attribute names on an element AND its descendants (audit
+ * 2026-12-17): a cell whose IMAGE carries a bare `data-editable` serializes
+ * with `data-editable=""` inside the cell's needle, so the bare-attribute
+ * variants must know that name even though the anchor (the cell) does not
+ * carry it itself. Deduplicated across the subtree; the MAX_BARE_ATTRIBUTES
+ * cap in attributeFormVariants still applies to the total.
+ */
+function emptyValuedAttributeNames(anchor: Element): string[] {
+  const names = new Set<string>();
+  for (const element of [anchor, ...Array.from(anchor.querySelectorAll('*'))]) {
+    for (const name of element.getAttributeNames()) {
+      if (element.getAttribute(name) === '') names.add(name);
+    }
+  }
+  return Array.from(names);
+}
+
+/**
+ * Matches an attribute value that is an image path (audit 2026-12-17):
+ * it ends with an image extension, optionally followed by a query or a
+ * fragment. Used to strip a cloned cell's stale links from the OLD photo.
+ */
+const IMAGE_PATH_VALUE = /\.(?:jpe?g|png|gif|webp|avif|svg)(?:[?#].*)?$/i;
 
 function attributeFormVariants(serialized: string, emptyValuedNames: string[]): string[] {
   if (emptyValuedNames.length === 0 || emptyValuedNames.length > MAX_BARE_ATTRIBUTES) {
@@ -284,26 +327,35 @@ function countIdenticalElements(dom: Document, serialized: string): number {
 function removeAloneLineAware(sourceHtml: string, needle: string, occurrence = 0): string {
   const idx = indexOfOccurrence(sourceHtml, needle, occurrence);
   if (idx < 0) return sourceHtml;
+  return removeSpanAloneLineAware(sourceHtml, idx, idx + needle.length);
+}
 
+/** Span core of `removeAloneLineAware`: removes the bytes `[start, end)` —
+ * the needle occurrence, or the target's tolerantly aligned span (final
+ * fix 2026-12-15) — swallowing the element's whole line when it sat alone
+ * on it. */
+function removeSpanAloneLineAware(sourceHtml: string, start: number, end: number): string {
   // Indentation directly before the element, if any.
-  let start = idx;
-  while (start > 0 && (sourceHtml[start - 1] === ' ' || sourceHtml[start - 1] === '\t')) start--;
-  const newlineBefore = start > 0 && sourceHtml[start - 1] === '\n';
-  const crBefore = newlineBefore && start > 1 && sourceHtml[start - 2] === '\r';
+  let lineStart = start;
+  while (lineStart > 0 && (sourceHtml[lineStart - 1] === ' ' || sourceHtml[lineStart - 1] === '\t'))
+    lineStart--;
+  const newlineBefore = lineStart > 0 && sourceHtml[lineStart - 1] === '\n';
+  const crBefore = newlineBefore && lineStart > 1 && sourceHtml[lineStart - 2] === '\r';
 
   // Trailing spaces/tabs after the element, and whether a line ending follows.
-  let scan = idx + needle.length;
+  let scan = end;
   while (scan < sourceHtml.length && (sourceHtml[scan] === ' ' || sourceHtml[scan] === '\t')) scan++;
   const crlfAfter = sourceHtml[scan] === '\r' && sourceHtml[scan + 1] === '\n';
   const newlineAfter = crlfAfter || sourceHtml[scan] === '\n';
 
-  const aloneOnLine = (start === 0 || newlineBefore) && (scan === sourceHtml.length || newlineAfter);
+  const aloneOnLine =
+    (lineStart === 0 || newlineBefore) && (scan === sourceHtml.length || newlineAfter);
   if (!aloneOnLine) {
-    return sourceHtml.slice(0, idx) + sourceHtml.slice(idx + needle.length);
+    return sourceHtml.slice(0, start) + sourceHtml.slice(end);
   }
   // Swallow the whole line, keeping a single line ending when the file
   // continues — in the file's own ending style.
-  const prefixEnd = crBefore ? start - 2 : newlineBefore ? start - 1 : 0;
+  const prefixEnd = crBefore ? lineStart - 2 : newlineBefore ? lineStart - 1 : 0;
   const keep = newlineBefore ? (crBefore ? '\r\n' : '\n') : '';
   const suffixStart = crlfAfter ? scan + 2 : newlineAfter ? scan + 1 : scan;
   return sourceHtml.slice(0, prefixEnd) + keep + sourceHtml.slice(suffixStart);
@@ -345,12 +397,12 @@ function freshUid(): string {
  * DOM-based parser implementation.
  *
  * All methods are pure: they read or produce EditableDocument values and
- * never hold persistent state. Element ids are assigned by parse order so
- * they are stable across text/src edits (no focus loss while typing) and
- * collision-free (a 32-bit hash could otherwise route an edit to the wrong
- * element). Element uids (D5) are identity, not position: apply() maps each
- * old element to its DOM node before the edit and keeps the uid of every
- * node that survives it.
+ * never hold persistent state. An element's id is its unique selector and
+ * the lookup key for EditOperation.elementId; it shifts whenever an insert
+ * or delete before the element renumbers its siblings, so the stable
+ * identity is `uid`. Element uids (D5) are identity, not position: apply()
+ * maps each old element to its DOM node before the edit and keeps the uid
+ * of every node that survives it.
  */
 export class DomHtmlParser implements HtmlParser {
   /** Parses raw HTML into an editable document model for the given element mode. */
@@ -411,41 +463,117 @@ export class DomHtmlParser implements HtmlParser {
     const sourceOccurrences = countOccurrences(document.sourceHtml, oldOuter);
     const baseOrdinal = sourceOccurrences > 1 ? occurrenceOrdinal(dom, element, oldOuter) : -1;
     const baseIdentical = sourceOccurrences > 1 ? countIdenticalElements(dom, oldOuter) : 0;
+    // The target's PRE-edit attribute key (T6): the switch below may change
+    // the element (a src edit), but the source still holds the old values —
+    // tolerant matching must key on them.
+    const targetKey = elementAttributeKey(element);
     // Insert results carry the same data, captured before their own DOM
-    // mutation (created element / clone).
-    let insertOrdinal = -1;
-    let insertIdentical = 0;
-    let insertOccurrences = 0;
+    // mutation (created element / clone); the image-only cell delete
+    // (audit 2026-12-17) captures the CELL's numbers the same way, before
+    // its own removal.
+    let unitOrdinal = -1;
+    let unitIdentical = 0;
+    let unitOccurrences = 0;
+    // The anchor's PRE-mutation serialization, for the one edit whose
+    // mutation changes the anchor's own markup (the <picture> replace
+    // below): the needle must be the form the SOURCE holds, not the form
+    // the edit leaves behind.
+    let unitOldOuter: string | null = null;
     let replacement = oldOuter;
     let error: string | null = null;
     let createdHtml: string | null = null;
     let insertPosition: 'above' | 'below' | null = null;
     // The element whose serialized markup the surgical patch splices around:
-    // the target itself, or the cloned wrapper unit for unit inserts.
+    // the target itself, the cloned wrapper unit for unit inserts, or the
+    // image-only cell for a whole-cell delete.
     let anchor: Element = element;
+    // Occurrence data for a splice anchor other than the target, gated by
+    // the cheap source-side count (N3) and computed BEFORE the mutation —
+    // the same mechanism as insertSibling's anchorOccurrenceData.
+    const unitOccurrenceData = (anchorElement: Element): {
+      ordinal: number;
+      identical: number;
+      occurrences: number;
+    } => {
+      const occurrences = countOccurrences(document.sourceHtml, anchorElement.outerHTML);
+      if (occurrences <= 1) {
+        return { ordinal: -1, identical: 0, occurrences };
+      }
+      return {
+        ordinal: occurrenceOrdinal(dom, anchorElement, anchorElement.outerHTML),
+        identical: countIdenticalElements(dom, anchorElement.outerHTML),
+        occurrences,
+      };
+    };
 
     switch (operation.type) {
       case 'edit-text':
         error = editText(element, operation.value);
         if (!error) replacement = element.outerHTML;
         break;
-      case 'replace-image':
+      case 'replace-image': {
+        // A replace that drops the wrapping <picture>'s <source> children
+        // changes markup OUTSIDE the img, so the surgical patch has to splice
+        // around the whole picture (ruling 1, 2026-12-18) — an img-only patch
+        // would leave the stale sources in the source bytes and fail the
+        // proof, forcing the whole-document fallback. The picture's
+        // occurrence numbers and its pre-mutation serialization are captured
+        // BEFORE replaceImage mutates it, exactly like the image-only cell
+        // delete; provesPatch still gates the candidate.
+        const picture = element.tagName === 'IMG' ? element.closest('picture') : null;
+        const sourcesBefore = picture ? picture.querySelectorAll('source').length : 0;
+        if (picture && sourcesBefore > 0) {
+          unitOldOuter = picture.outerHTML;
+          const data = unitOccurrenceData(picture);
+          unitOrdinal = data.ordinal;
+          unitIdentical = data.identical;
+          unitOccurrences = data.occurrences;
+        }
         error = replaceImage(element, operation.value);
+        if (!error) {
+          if (picture && sourcesBefore > 0 && picture.querySelectorAll('source').length < sourcesBefore) {
+            anchor = picture;
+            replacement = picture.outerHTML;
+          } else {
+            replacement = element.outerHTML;
+          }
+        }
+        break;
+      }
+      case 'edit-alt':
+        error = editAlt(element, operation.value);
         if (!error) replacement = element.outerHTML;
         break;
-      case 'delete':
-        element.remove();
+      case 'delete': {
+        // An image-only cell loses the WHOLE cell (audit 2026-12-17):
+        // deleting just the img would leave an empty husk cell behind. The
+        // cell's occurrence data is captured BEFORE the removal (the
+        // removal would break identical-element counting), and provesPatch
+        // still gates the candidate. A text card, a row container and a
+        // bare row lose only the img, as today.
+        const cell = element.tagName === 'IMG' ? imageOnlyWrapperUnit(element) : null;
+        if (cell) {
+          const data = unitOccurrenceData(cell);
+          unitOrdinal = data.ordinal;
+          unitIdentical = data.identical;
+          unitOccurrences = data.occurrences;
+          anchor = cell;
+          cell.remove();
+        } else {
+          element.remove();
+        }
         replacement = '';
         break;
+      }
       case 'insert-above': {
         const result = insertSibling(element, 'above', operation.insertTag, document.mode, document.sourceHtml);
         if (result) {
           createdHtml = result.created.outerHTML;
           insertPosition = 'above';
           anchor = result.anchor;
-          insertOrdinal = result.anchorOrdinal;
-          insertIdentical = result.anchorIdentical;
-          insertOccurrences = result.anchorOccurrences;
+          unitOrdinal = result.anchorOrdinal;
+          unitIdentical = result.anchorIdentical;
+          unitOccurrences = result.anchorOccurrences;
         } else {
           error = 'An element type is required for insertion.';
         }
@@ -457,9 +585,9 @@ export class DomHtmlParser implements HtmlParser {
           createdHtml = result.created.outerHTML;
           insertPosition = 'below';
           anchor = result.anchor;
-          insertOrdinal = result.anchorOrdinal;
-          insertIdentical = result.anchorIdentical;
-          insertOccurrences = result.anchorOccurrences;
+          unitOrdinal = result.anchorOrdinal;
+          unitIdentical = result.anchorIdentical;
+          unitOccurrences = result.anchorOccurrences;
         } else {
           error = 'An element type is required for insertion.';
         }
@@ -471,22 +599,23 @@ export class DomHtmlParser implements HtmlParser {
       return { document, error };
     }
 
-    let sourceHtml: string;
-    if (replacement === oldOuter && createdHtml === null) {
-      sourceHtml = document.sourceHtml;
-    } else {
+    // The no-op case keeps the source byte-for-byte; every splice below
+    // assigns either its proven candidate or the lossless resort in full.
+    let sourceHtml = document.sourceHtml;
+    if (replacement !== oldOuter || createdHtml !== null) {
       // Resolve the needle: the anchor's serialized form first, then
       // bare-attribute variants for sources written with shorthand
-      // attributes. Unit inserts splice around the wrapper's markup.
-      const emptyValuedNames = anchor.getAttributeNames().filter(
-        (name) => anchor.getAttribute(name) === '',
-      );
-      let needle = anchor === element ? oldOuter : anchor.outerHTML;
+      // attributes. Unit inserts splice around the wrapper's markup. The
+      // variant names come from the anchor AND its descendants (a bare
+      // attribute on the cell's image is part of the cell's needle).
+      const emptyValuedNames = emptyValuedAttributeNames(anchor);
+      let needle = anchor === element ? oldOuter : (unitOldOuter ?? anchor.outerHTML);
       let occurrence = 0;
       // Recount for the anchor===element case is unnecessary — the cheap
-      // source-side count was taken pre-switch (N3); unit inserts carry
-      // theirs from insertSibling.
-      let occurrences = anchor === element ? sourceOccurrences : insertOccurrences;
+      // source-side count was taken pre-switch (N3); unit inserts,
+      // whole-cell deletes and the <picture> replace carry theirs from the
+      // pre-mutation capture.
+      let occurrences = anchor === element ? sourceOccurrences : unitOccurrences;
       if (occurrences !== 1) {
         for (const variant of attributeFormVariants(needle, emptyValuedNames)) {
           const variantOccurrences = countOccurrences(document.sourceHtml, variant);
@@ -502,10 +631,25 @@ export class DomHtmlParser implements HtmlParser {
       // identical element in document order — sound whenever every identical
       // element is written the same way (occurrences === identical count).
       // Otherwise (mixed source formatting, or the needle is not found at
-      // all because the DOM normalized malformed markup) fall back to a full
-      // re-serialization, preserving the doctype and the trailing newline.
+      // all because the DOM normalized the markup) the direct splice has no
+      // position to trust.
+      //
+      // EVERY committed candidate is proven before it is committed (final
+      // fix 2026-12-15). A spelled-once needle proves nothing either way —
+      // the one verbatim occurrence can belong to a content-identical TWIN
+      // written in a different attribute form — so the candidate must
+      // re-parse to exactly the edited document AND keep every byte outside
+      // the real <html>…</html> verbatim (provesPatch). A failed proof
+      // falls through to the tolerant patch, then the whole-document
+      // fallback, lossless outside the real <html> boundaries (finding 2).
+      // When the document holds several needle-identical elements while the
+      // source spells the needle only once, a re-parse cannot arbitrate at
+      // all — the survivors serialize identically whatever the splice hit
+      // (delete, insert-above) — so the target's own bytes are located
+      // FIRST by tolerant alignment: tag + decoded attribute set,
+      // census-checked (alignedSpan).
       const applyFallback = (): string => {
-        let html = fallbackSerialize(dom);
+        let html = fallbackSerialize(dom, document.sourceHtml);
         if (document.sourceHtml.endsWith('\n') && !html.endsWith('\n')) {
           html += '\n';
         }
@@ -513,8 +657,8 @@ export class DomHtmlParser implements HtmlParser {
       };
       let fallback = false;
       if (occurrences > 1) {
-        const ordinal = anchor === element ? baseOrdinal : insertOrdinal;
-        const identical = anchor === element ? baseIdentical : insertIdentical;
+        const ordinal = anchor === element ? baseOrdinal : unitOrdinal;
+        const identical = anchor === element ? baseIdentical : unitIdentical;
         if (ordinal >= 0 && occurrences === identical) {
           occurrence = ordinal;
         } else {
@@ -524,38 +668,138 @@ export class DomHtmlParser implements HtmlParser {
         fallback = true;
       }
 
-      if (fallback) {
-        sourceHtml = applyFallback();
-      } else if (createdHtml !== null && insertPosition !== null) {
-        // Keep the author's source form for the anchor element; only the
-        // new element's markup is added. When the anchor sits alone on its
-        // line, the insert gets its own line with the anchor's indentation
-        // (in the file's line-ending style) instead of gluing to the line.
-        const idx = indexOfOccurrence(document.sourceHtml, needle, occurrence);
-        if (idx < 0) {
-          sourceHtml = applyFallback();
-        } else {
-          const line = lineContext(document.sourceHtml, idx, needle.length);
-          const joined = line.aloneOnLine
-            ? insertPosition === 'above'
-              ? `${createdHtml}${line.lineEnding}${line.indent}${needle}`
-              : `${needle}${line.lineEnding}${line.indent}${createdHtml}`
-            : insertPosition === 'above'
-              ? `${createdHtml}${needle}`
-              : `${needle}${createdHtml}`;
-          sourceHtml = replaceOccurrence(document.sourceHtml, needle, occurrence, joined);
+      // Twin-hiding alignment (final fix 2026-12-15). A delete of (or an
+      // insert beside) an element that shares its tag + attribute key with
+      // a sibling cannot be positioned by the spelled-once needle: hitting
+      // the sibling can serialize identically, so the proof below would
+      // accept the wrong bytes. When the census finds several same-key
+      // elements AND the source holds exactly that many tolerantly matching
+      // spans, the ordinal-th span IS the target's own bytes — whatever
+      // form they were written in — and the splice uses it. A census that
+      // cannot be aligned trusts no position: the candidate is dropped and
+      // the lossless resorts take over. Surgical edits are excluded: their
+      // mis-hits are visible to the proof, and the tolerant patch
+      // re-locates them with the same census. Wrapper-unit inserts splice
+      // around the unit, not the target, and stay on the verbatim+proof
+      // route. Delete removes the target itself, so its census reads a
+      // re-parse of the PRE-EDIT source (the mutated dom no longer holds
+      // the removed node); inserts keep every pre-edit node alive and census
+      // the mutated dom.
+      let alignedSpan: { start: number; end: number } | null = null;
+      if (
+        occurrences === 1 &&
+        !fallback &&
+        anchor === element &&
+        (operation.type === 'delete' || (createdHtml !== null && insertPosition !== null))
+      ) {
+        const censusDom =
+          operation.type === 'delete'
+            ? new DOMParser().parseFromString(document.sourceHtml, 'text/html')
+            : dom;
+        const targetTag = element.tagName.toLowerCase();
+        const { ordinal, total } = tolerantOrdinalAndTotal(
+          censusDom,
+          document.elements,
+          target.selector,
+          targetTag,
+          targetKey,
+        );
+        if (total > 1) {
+          const spans = tolerantSpans(document.sourceHtml, targetTag, targetKey);
+          alignedSpan = spans.length === total ? (spans[ordinal] ?? null) : null;
+          if (alignedSpan === null) {
+            // No trusted position: fall through to the lossless resorts.
+            fallback = true;
+          }
         }
-      } else if (operation.type === 'delete') {
-        sourceHtml = removeAloneLineAware(document.sourceHtml, needle, occurrence);
-      } else {
-        // Surgical patch: replace only this element's markup, leaving the
-        // rest of the source byte-for-byte intact (clean git diffs).
-        sourceHtml = replaceOccurrence(document.sourceHtml, needle, occurrence, replacement);
+      }
+
+      let committed: string | null = null;
+      if (!fallback) {
+        if (createdHtml !== null && insertPosition !== null) {
+          // Keep the author's source form for the anchor element; only the
+          // new element's markup is added. When the anchor sits alone on its
+          // line, the insert gets its own line with the anchor's indentation
+          // (in the file's line-ending style) instead of gluing to the line.
+          const start =
+            alignedSpan !== null
+              ? alignedSpan.start
+              : indexOfOccurrence(document.sourceHtml, needle, occurrence);
+          if (start >= 0) {
+            const end = alignedSpan !== null ? alignedSpan.end : start + needle.length;
+            const anchorHtml = document.sourceHtml.slice(start, end);
+            const line = lineContext(document.sourceHtml, start, end - start);
+            const joined = line.aloneOnLine
+              ? insertPosition === 'above'
+                ? `${createdHtml}${line.lineEnding}${line.indent}${anchorHtml}`
+                : `${anchorHtml}${line.lineEnding}${line.indent}${createdHtml}`
+              : insertPosition === 'above'
+                ? `${createdHtml}${anchorHtml}`
+                : `${anchorHtml}${createdHtml}`;
+            committed = `${document.sourceHtml.slice(0, start)}${joined}${document.sourceHtml.slice(end)}`;
+          }
+        } else if (operation.type === 'delete') {
+          committed =
+            alignedSpan !== null
+              ? removeSpanAloneLineAware(document.sourceHtml, alignedSpan.start, alignedSpan.end)
+              : removeAloneLineAware(document.sourceHtml, needle, occurrence);
+        } else {
+          // Surgical patch: replace only this element's markup, leaving the
+          // rest of the source byte-for-byte intact (clean git diffs).
+          committed =
+            alignedSpan !== null
+              ? `${document.sourceHtml.slice(0, alignedSpan.start)}${replacement}${document.sourceHtml.slice(alignedSpan.end)}`
+              : replaceOccurrence(document.sourceHtml, needle, occurrence, replacement);
+        }
+        // An unproven candidate is never committed: fall through to the
+        // tolerant patch, then the whole-document fallback.
+        if (committed !== null && provesPatch(committed, dom, document.sourceHtml)) {
+          sourceHtml = committed;
+        } else {
+          fallback = true;
+        }
+      }
+
+      if (fallback) {
+        // Only surgical edits take the tolerant resort; inserts keep their
+        // own anchor machinery and deletes keep alone-line handling. The
+        // tolerant patch is gated by the same proof. It re-locates the
+        // TARGET's own span and writes `replacement` there, so it is
+        // excluded when the anchor is wider than the target (the <picture>
+        // replace): a picture-wide replacement belongs at the picture's span,
+        // not the img's — that edit goes straight to the lossless fallback.
+        let tolerantHtml: string | null = null;
+        if (createdHtml === null && replacement !== '' && anchor === element) {
+          tolerantHtml = tolerantPatch(
+            document.sourceHtml,
+            dom,
+            document.elements,
+            target.selector,
+            targetKey,
+            replacement,
+          );
+        }
+        sourceHtml = tolerantHtml !== null ? tolerantHtml : applyFallback();
       }
     }
 
     return { document: toEditableDocument(dom, sourceHtml, document.mode, knownUids), error: null };
   }
+}
+
+/** Sets the alternative text of an image (audit 2026-12-14,
+ * accessibility). An empty value KEEPS the attribute at alt="" — the
+ * attribute is never removed: a missing alt is undecided markup, alt="" is
+ * the explicit "decorative image" statement. */
+function editAlt(element: Element, value: string | null): string | null {
+  if (element.tagName.toLowerCase() !== 'img') {
+    return 'Alt text is only available for images.';
+  }
+  if (value == null) {
+    return 'Alt value is required.';
+  }
+  element.setAttribute('alt', value);
+  return null;
 }
 
 /** Edits the text content of a non-image element. */
@@ -598,7 +842,10 @@ function editText(element: Element, value: string | null): string | null {
  * A DIFFERENT non-empty src drops the element's `srcset` and `sizes`
  * (audit 2026-12-14, T7): they describe variants of the OLD image, and
  * browsers prefer srcset over src — keeping them would keep showing the
- * old picture after the replace. The new image has no variants. */
+ * old picture after the replace. The new image has no variants. The same
+ * holds for the <source> children of a wrapping <picture> (audit
+ * 2026-12-17): they outrank src for every browser, so a replace removes
+ * them too. */
 function replaceImage(element: Element, value: string | null): string | null {
   if (element.tagName.toLowerCase() !== 'img') {
     return 'Image replacement is only available for images.';
@@ -612,6 +859,10 @@ function replaceImage(element: Element, value: string | null): string | null {
     if (next !== '') {
       element.removeAttribute('srcset');
       element.removeAttribute('sizes');
+      const picture = element.closest('picture');
+      if (picture) {
+        picture.querySelectorAll('source').forEach((source) => source.remove());
+      }
     }
   }
   return null;
@@ -638,24 +889,102 @@ interface InsertResult {
 }
 
 /**
+ * Whether `cell` is an IMAGE-ONLY cell around `anchor` (audit 2026-12-17):
+ * apart from the anchor image and the wrappers between it and the cell
+ * (the elements that contain only that image, plus <source>/<track> inside
+ * a <picture>), the cell holds no text other than a caption — a
+ * <figcaption> or an element carrying data-editable/data-editable-block.
+ * Any other element with non-whitespace text, or any non-whitespace text
+ * directly inside the cell, makes it a TEXT CARD.
+ */
+function isImageOnlyCell(cell: Element, anchor: Element): boolean {
+  // The wrapper path from the cell down to the anchor holds only the anchor
+  // image (the climb verified every step is textless and single-image), so
+  // those elements — and the picture plumbing tags — never count as text.
+  const exempt = new Set<Node>([anchor, cell]);
+  for (let node = anchor.parentElement; node && node !== cell; node = node.parentElement) {
+    exempt.add(node);
+  }
+  for (const plumbing of Array.from(cell.querySelectorAll('source, track'))) {
+    exempt.add(plumbing);
+  }
+  // No non-whitespace text directly inside the cell.
+  for (const child of Array.from(cell.childNodes)) {
+    if (child.nodeType === 3 /* TEXT_NODE */ && /\S/.test(child.nodeValue ?? '')) return false;
+  }
+  // Every OTHER element must be textless or a caption.
+  for (const element of Array.from(cell.querySelectorAll('*'))) {
+    if (exempt.has(element)) continue;
+    if (!/\S/.test(element.textContent ?? '')) continue;
+    if (
+      element.tagName === 'FIGCAPTION' ||
+      element.hasAttribute('data-editable') ||
+      element.hasAttribute('data-editable-block')
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * The image-only repeating cell around an image target, or null (audit
+ * 2026-12-17): the wrapper unit the finder returns, ONLY when it is
+ * image-only. A text card the finder returns for its direct parent never
+ * counts — it keeps today's behaviour (clone on insert, image-only delete).
+ */
+function imageOnlyWrapperUnit(target: Element): Element | null {
+  const unit = repeatingWrapperUnit(target);
+  if (!unit) return null;
+  return isImageOnlyCell(unit, target) ? unit : null;
+}
+
+/**
  * The repeating wrapper unit around an image anchor, or null.
  *
- * Qualifies when the anchor img's parent is a "cell" — an element with at
- * least two same-tag siblings (a row/grid of figure, li, div cells) — and
- * that cell contains exactly ONE image (the anchor). Cells holding several
- * images are row containers, not units: adding an image there means adding
- * a direct sibling, which the site CSS already places correctly.
+ * Qualifies when a "cell" around the anchor img — an element with at least
+ * two same-tag siblings (a row/grid of figure, li, div cells) — contains
+ * exactly ONE image (the anchor). Cells holding several images are row
+ * containers, not units: adding an image there means adding a direct
+ * sibling, which the site CSS already places correctly.
+ *
+ * Detection climbs (audit 2026-12-17): for <figure><a><img></a></figure>
+ * grids the img's direct parent is the link, which has no same-tag
+ * siblings, so the old one-level-up look found nothing and the new photo
+ * was inserted inside the SAME link. The walk starts at the img's parent
+ * and climbs only through PURE wrappers of this image (one img, no text at
+ * all). The img's DIRECT parent keeps the old qualification verbatim — a
+ * text card there is still the unit (today's clone behaviour) — while a
+ * candidate reached by CLIMBING must additionally be image-only (a text
+ * card reached by climbing returns null, so the new img lands beside the
+ * old one inside the wrapper, as today).
  */
 function repeatingWrapperUnit(target: Element): Element | null {
-  const wrapper = target.parentElement;
-  if (!wrapper || wrapper.tagName === 'BODY' || wrapper.tagName === 'HTML') return null;
-  const grand = wrapper.parentElement;
-  if (!grand || grand.tagName === 'BODY' || grand.tagName === 'HTML') return null;
-  const sameTag = Array.from(grand.children).filter((el) => el.tagName === wrapper.tagName);
-  if (sameTag.length < 2) return null;
-  const images = wrapper.querySelectorAll('img');
-  if (images.length !== 1 || images[0] !== target) return null;
-  return wrapper;
+  const start: Element | null = target.parentElement;
+  if (!start || start.tagName === 'BODY' || start.tagName === 'HTML') return null;
+  let node: Element | null = start;
+  while (node !== null && node.tagName !== 'BODY' && node.tagName !== 'HTML') {
+    const current: Element = node;
+    const parent: Element | null = current.parentElement;
+    if (!parent) return null;
+    const sameTag = Array.from(parent.children).filter((el) => el.tagName === current.tagName);
+    const images = current.querySelectorAll('img');
+    if (sameTag.length >= 2) {
+      // The candidate cell. Exactly one image (the anchor) or it is a row
+      // container — null, at every level (today's rule). The direct parent
+      // keeps today's behaviour whatever kind of card it is; a climbed
+      // candidate must be image-only.
+      if (images.length !== 1 || images[0] !== target) return null;
+      if (current !== start && !isImageOnlyCell(current, target)) return null;
+      return current;
+    }
+    // Not a candidate: climb only through a pure wrapper of this image.
+    if (images.length !== 1 || images[0] !== target) return null;
+    if ((current.textContent ?? '').trim() !== '') return null;
+    node = parent;
+  }
+  return null;
 }
 
 /**
@@ -663,8 +992,8 @@ function repeatingWrapperUnit(target: Element): Element | null {
  * element and the splice anchor, or null if no tag was supplied.
  *
  * The created element adopts the styling parameters of the nearest same-tag
- * sibling (class, and image sizing attributes) so new content fits the block
- * it is added to — the site's CSS remains the design authority.
+ * sibling (class, and an image's loading/decoding hints) so new content fits
+ * the block it is added to — the site's CSS remains the design authority.
  *
  * Wrapper-based grids (audit 2026-11-15): when the anchor img sits inside a
  * repeating unit (a figure/li cell among same-tag siblings), the unit is
@@ -741,6 +1070,42 @@ function insertSibling(
       const cloneImage = cloneImages[unitImages.indexOf(target)];
       if (cloneImage) {
         cloneImage.replaceWith(created);
+      }
+      // THEN strip the clone's stale identity and media plumbing (audit
+      // 2026-12-17): a cloned id repeats the anchor cell's; the anchor's
+      // link href and image-path data-* point at the OLD photo; a cloned
+      // <figcaption> duplicates the anchor cell's copy; a cloned <source>
+      // keeps showing the old picture no matter what the fresh <img> says.
+      // class, target, rel and non-image-path data-* survive. The clone
+      // itself can BE the link/caption/picture (a direct-parent cell), so
+      // the scans include it.
+      const stripTargets = (selector: string): Element[] =>
+        (clone.matches(selector) ? [clone] : []).concat(
+          Array.from(clone.querySelectorAll(selector)),
+        );
+      clone.removeAttribute('id');
+      for (const el of Array.from(clone.querySelectorAll('*'))) {
+        el.removeAttribute('id');
+      }
+      for (const link of stripTargets('a')) {
+        if (!link.contains(created)) continue;
+        link.removeAttribute('href');
+        for (const name of Array.from(link.getAttributeNames())) {
+          if (
+            name.startsWith('data-') &&
+            IMAGE_PATH_VALUE.test(link.getAttribute(name) ?? '')
+          ) {
+            link.removeAttribute(name);
+          }
+        }
+      }
+      for (const caption of stripTargets('figcaption')) {
+        if (caption.contains(created)) continue; // never the fresh image's wrapper
+        caption.remove();
+      }
+      for (const picture of stripTargets('picture')) {
+        if (!picture.contains(created)) continue;
+        picture.querySelectorAll('source').forEach((source) => source.remove());
       }
       // THEN strip CMS-managed text from the clone — never the fresh image
       // (created carries data-editable in editable mode) nor any element
@@ -918,6 +1283,7 @@ function toEditableDocument(
       tagName: element.tagName.toLowerCase(),
       textContent: isImage ? null : elementToText(element),
       src: isImage ? element.getAttribute('src') : null,
+      alt: isImage ? element.getAttribute('alt') : null,
       containsMarkup: hasFlattenableChildren(element),
       selector,
     };
@@ -937,8 +1303,438 @@ function countOccurrences(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }
 
-/** Full re-serialization fallback that preserves the doctype. */
-function fallbackSerialize(document: Document): string {
+/**
+ * Full re-serialization fallback, lossless OUTSIDE the document element
+ * (audit 2026-12-14, T6): the source's doctype and everything before the
+ * real `<html` and after the real `</html>` — leading/trailing comments
+ * included — are kept verbatim; only the document element's serialization
+ * is spliced in between. The document element's real boundaries are found
+ * by a scan that skips comments and raw-text content (review 2026-12-15,
+ * finding 2): a comment containing `<html>` or `</html>` must never pass
+ * for the edge, or the splice swallows the comment's opener and the whole
+ * page ends up inside an unterminated comment. Sources without a real
+ * `<html>…</html>` pair (fragments) keep the old doctype + outerHTML form.
+ */
+function fallbackSerialize(document: Document, sourceHtml: string): string {
+  const span = documentElementSpan(sourceHtml);
+  if (span) {
+    return `${sourceHtml.slice(0, span.start)}${
+      document.documentElement.outerHTML
+    }${sourceHtml.slice(span.end)}`;
+  }
   const doctype = document.doctype ? `<!doctype ${document.doctype.name}>` : '';
   return `${doctype}${document.documentElement.outerHTML}`;
+}
+
+/**
+ * Elements whose content is raw text or escapable raw text: no markup is
+ * parsed inside them, so tag scanners must jump from the start tag to the
+ * matching end tag instead of walking the content (finding 1: a `<p>`
+ * inside a script string used to count as a nested tag and swallow the
+ * rest of the page into the patched span).
+ */
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
+
+/** Index just past a raw-text element's end tag (`</script>` etc.),
+ * matched case-insensitively; end of source when it never closes. */
+function skipRawText(source: string, tagName: string, from: number): number {
+  const close = source.toLowerCase().indexOf(`</${tagName}`, from);
+  if (close < 0) return source.length;
+  return skipTag(source, close);
+}
+
+/**
+ * Whether the `<` at `lt` opens an end tag for `name`, case-insensitively
+ * and only when followed by `>` or whitespace (`</p>` yes, `</pre>` no).
+ */
+function isEndTagOf(source: string, lt: number, name: string): boolean {
+  if (source[lt + 1] !== '/') return false;
+  if (source.slice(lt + 2, lt + 2 + name.length).toLowerCase() !== name) return false;
+  const next = source[lt + 2 + name.length];
+  return next === undefined || next === '>' || /\s/.test(next);
+}
+
+/**
+ * The document element's REAL source boundaries: the index of its `<html`
+ * start tag and the index just past its LAST real `</html>` end tag, found
+ * by a scan that skips comments, declarations and raw-text content — the
+ * only boundaries a whole-document splice may use (finding 2). Null when
+ * the source has no real `<html>…</html>` pair (fragment fallback).
+ */
+function documentElementSpan(sourceHtml: string): { start: number; end: number } | null {
+  let openStart = -1;
+  let closeEnd = -1;
+  let i = 0;
+  while (i < sourceHtml.length) {
+    const lt = sourceHtml.indexOf('<', i);
+    if (lt < 0) break;
+    if (sourceHtml.startsWith('<!--', lt)) {
+      const end = sourceHtml.indexOf('-->', lt + 4);
+      i = end < 0 ? sourceHtml.length : end + 3;
+      continue;
+    }
+    if (sourceHtml[lt + 1] === '!') {
+      i = skipTag(sourceHtml, lt);
+      continue;
+    }
+    if (sourceHtml[lt + 1] === '/') {
+      if (isEndTagOf(sourceHtml, lt, 'html')) closeEnd = skipTag(sourceHtml, lt);
+      i = skipTag(sourceHtml, lt);
+      continue;
+    }
+    const parsed = parseStartTag(sourceHtml, lt);
+    if (!parsed) {
+      i = lt + 1;
+      continue;
+    }
+    if (RAW_TEXT_TAGS.has(parsed.name) && !parsed.selfClose) {
+      i = skipRawText(sourceHtml, parsed.name, parsed.end);
+      continue;
+    }
+    if (openStart < 0 && parsed.name === 'html') openStart = lt;
+    i = parsed.end;
+  }
+  return openStart >= 0 && closeEnd > openStart ? { start: openStart, end: closeEnd } : null;
+}
+
+/**
+ * The proof every committed splice must pass (final fix 2026-12-15). A
+ * candidate source string is committed only when
+ * (a) it re-parses to exactly the edited document — the doctype, every
+ *     Document-level comment, and the whole documentElement serialization.
+ *     Whitespace-only text nodes are stripped on both sides first:
+ *     alone-on-line splices intentionally move line breaks and indentation
+ *     between siblings, which the DOM holds as differently ARRANGED
+ *     whitespace-only text nodes — formatting, not content. Any other
+ *     difference (a swallowed or duplicated neighbor, a hit on the wrong
+ *     twin, altered attributes or text) fails here.
+ * and (b) when the source has a real `<html>…</html>` pair, not one byte
+ *     outside the document element changed — the candidate must keep the
+ *     source's own prefix and suffix verbatim (so a patch that eats a
+ *     trailing comment, for instance, is refused even though the comment
+ *     is invisible to the documentElement serialization).
+ * The caller falls through to the next resort on `false`.
+ */
+function provesPatch(candidate: string, edited: Document, sourceHtml: string): boolean {
+  const span = documentElementSpan(sourceHtml);
+  if (
+    span &&
+    (!candidate.startsWith(sourceHtml.slice(0, span.start)) ||
+      !candidate.endsWith(sourceHtml.slice(span.end)))
+  ) {
+    return false;
+  }
+  const reparsed = new DOMParser().parseFromString(candidate, 'text/html');
+  if (documentLevelIdentity(reparsed) !== documentLevelIdentity(edited)) return false;
+  return (
+    serializeWithoutWhitespaceOnlyText(reparsed.documentElement) ===
+    serializeWithoutWhitespaceOnlyText(edited.documentElement)
+  );
+}
+
+/** The document-level identity of a parsed document: the doctype and every
+ * Document-level comment, in order — the part of the document the
+ * documentElement serialization cannot see. (Node type numbers, not the
+ * `Node` constants: the single-file bundle has no global `Node`.) */
+function documentLevelIdentity(doc: Document): string {
+  const parts: string[] = [];
+  for (const node of Array.from(doc.childNodes)) {
+    if (node.nodeType === 8 /* COMMENT_NODE */) {
+      parts.push(`#${node.nodeValue ?? ''}`);
+    } else if (node.nodeType === 10 /* DOCUMENT_TYPE_NODE */) {
+      const doctype = node as DocumentType;
+      parts.push(`!${doctype.name}|${doctype.publicId}|${doctype.systemId}`);
+    }
+  }
+  return parts.join('\n');
+}
+
+/** Serialization with whitespace-only text nodes removed (see provesPatch). */
+function serializeWithoutWhitespaceOnlyText(root: Element): string {
+  const clone = root.cloneNode(true) as Element;
+  stripWhitespaceOnlyText(clone);
+  return clone.outerHTML;
+}
+
+function stripWhitespaceOnlyText(node: Node): void {
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType === 3 /* TEXT_NODE */) {
+      if (!/\S/.test(child.nodeValue ?? '')) node.removeChild(child);
+    } else {
+      stripWhitespaceOnlyText(child);
+    }
+  }
+}
+
+/**
+ * Tolerant element location (audit 2026-12-14, T6). When an element's
+ * serialized form is not in the source verbatim — the author wrote single
+ * quotes, ` />`, entities, or a different attribute order — the element is
+ * located by tag name + decoded attribute SET instead, patching only that
+ * element's source span. The result is verified by re-parsing (every other
+ * element must serialize exactly as before); any doubt falls back to the
+ * whole-document fallback.
+ */
+
+/** HTML void elements: the source span is the start tag alone. */
+const VOID_HTML_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+/** Stable per-element key: sorted lower-cased attribute names with their
+ * (DOM-decoded) values. Two start tags match tolerantly when their tag
+ * name and key are equal, whatever the source's quoting, entity encoding,
+ * attribute order or ` />` style. */
+function elementAttributeKey(element: Element): string {
+  return element
+    .getAttributeNames()
+    .map((name) => name.toLowerCase())
+    .sort()
+    .map((name) => `${name}=${element.getAttribute(name)}`)
+    .join('|');
+}
+
+/** Sorts parsed attribute pairs into the element-key form. Duplicate
+ * source attributes keep both entries, so such a tag matches nothing —
+ * the DOM keeps only the first, and the mismatch is routed to the
+ * whole-document fallback. */
+function tolerantKeyFor(attrs: Array<[string, string]>): string {
+  return attrs
+    .slice()
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([name, value]) => `${name}=${value}`)
+    .join('|');
+}
+
+/** Decodes HTML entities in a raw source attribute value so it compares
+ * equal to the DOM's decoded attribute value. */
+function decodeAttributeValue(value: string): string {
+  if (!value.includes('&')) return value;
+  const decoder = document.createElement('textarea');
+  decoder.innerHTML = value;
+  return decoder.value;
+}
+
+/** Skips one tag (from its `<`) and returns the index just past its `>`;
+ * quoted attribute values are respected. */
+function skipTag(source: string, start: number): number {
+  let i = start + 1;
+  let quote: string | null = null;
+  while (i < source.length) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return source.length;
+}
+
+/** A start tag parsed from raw source: lower-cased name, attribute pairs
+ * with decoded values, the index just past its `>`, and whether it
+ * self-closes (` />`). */
+interface ParsedStartTag {
+  name: string;
+  attrs: Array<[string, string]>;
+  selfClose: boolean;
+  end: number;
+}
+
+/** Parses the start tag beginning at `start`, or null when the `<` does
+ * not open one (comment, doctype, end tag, malformed). */
+function parseStartTag(source: string, start: number): ParsedStartTag | null {
+  const match = source.slice(start, start + 64).match(/^<[a-zA-Z][^\s/>]*/);
+  if (!match) return null;
+  const name = match[0].slice(1).toLowerCase();
+  let i = start + match[0].length;
+  const attrs: Array<[string, string]> = [];
+  while (i < source.length) {
+    while (i < source.length && /\s/.test(source[i])) i += 1;
+    if (source[i] === '>') return { name, attrs, selfClose: false, end: i + 1 };
+    if (source[i] === '/' && source[i + 1] === '>') {
+      return { name, attrs, selfClose: true, end: i + 2 };
+    }
+    if (source[i] === undefined || source[i] === '<') return null;
+    const nameStart = i;
+    while (i < source.length && /[^\s=/>]/.test(source[i])) i += 1;
+    const attrName = source.slice(nameStart, i).toLowerCase();
+    if (!attrName) return null;
+    while (i < source.length && /\s/.test(source[i])) i += 1;
+    let attrValue = '';
+    if (source[i] === '=') {
+      i += 1;
+      while (i < source.length && /\s/.test(source[i])) i += 1;
+      const quote = source[i] === '"' || source[i] === "'" ? source[i] : null;
+      if (quote) {
+        i += 1;
+        const valueStart = i;
+        while (i < source.length && source[i] !== quote) i += 1;
+        attrValue = source.slice(valueStart, i);
+        i += 1; // closing quote
+      } else {
+        const valueStart = i;
+        while (i < source.length && !/\s/.test(source[i]) && source[i] !== '>') i += 1;
+        attrValue = source.slice(valueStart, i);
+      }
+    }
+    attrs.push([attrName, decodeAttributeValue(attrValue)]);
+  }
+  return null;
+}
+
+/** Depth-matches the end tag of a non-void element from just after its
+ * start tag; returns the index past `</tagName>`, or -1 when it never
+ * closes. End tags match case-insensitively, and raw-text content
+ * (`<script>`…`</script>`, `<style>`, `<textarea>`, `<title>`) is skipped
+ * whole: tags inside it are text, never markup (finding 1). */
+function findMatchingEndTag(source: string, from: number, tagName: string): number {
+  let depth = 1;
+  let i = from;
+  while (i < source.length) {
+    const lt = source.indexOf('<', i);
+    if (lt < 0) return -1;
+    if (source.startsWith('<!--', lt)) {
+      const end = source.indexOf('-->', lt + 4);
+      i = end < 0 ? source.length : end + 3;
+      continue;
+    }
+    if (isEndTagOf(source, lt, tagName)) {
+      depth -= 1;
+      if (depth === 0) return skipTag(source, lt);
+      i = skipTag(source, lt);
+      continue;
+    }
+    const parsed = parseStartTag(source, lt);
+    if (!parsed) {
+      i = lt + 1;
+      continue;
+    }
+    if (RAW_TEXT_TAGS.has(parsed.name) && !parsed.selfClose) {
+      i = skipRawText(source, parsed.name, parsed.end);
+      continue;
+    }
+    if (parsed.name === tagName && !parsed.selfClose && !VOID_HTML_TAGS.has(tagName)) depth += 1;
+    i = parsed.end;
+  }
+  return -1;
+}
+
+/** Scans the source for start tags that tolerantly match `tagName` + `key`
+ * and returns every matching ELEMENT's source span, in document order
+ * (start tag through its matching end tag; void or self-closed elements end
+ * at the start tag). Comments and raw-text content are skipped: a matching
+ * tag inside them is text, never markup (finding 1). The scan stops at the
+ * first match that never closes. */
+function tolerantSpans(
+  source: string,
+  tagName: string,
+  key: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let i = 0;
+  while (i < source.length) {
+    const lt = source.indexOf('<', i);
+    if (lt < 0) return spans;
+    if (source.startsWith('<!--', lt)) {
+      const end = source.indexOf('-->', lt + 4);
+      i = end < 0 ? source.length : end + 3;
+      continue;
+    }
+    if (source[lt + 1] === '!' || source[lt + 1] === '/') {
+      i = skipTag(source, lt);
+      continue;
+    }
+    const parsed = parseStartTag(source, lt);
+    if (!parsed) {
+      i = lt + 1;
+      continue;
+    }
+    if (RAW_TEXT_TAGS.has(parsed.name) && !parsed.selfClose) {
+      i = skipRawText(source, parsed.name, parsed.end);
+      continue;
+    }
+    if (parsed.name === tagName && tolerantKeyFor(parsed.attrs) === key) {
+      const end =
+        VOID_HTML_TAGS.has(tagName) || parsed.selfClose
+          ? parsed.end
+          : findMatchingEndTag(source, parsed.end, tagName);
+      if (end < 0) return spans;
+      spans.push({ start: lt, end });
+    }
+    i = parsed.end;
+  }
+  return spans;
+}
+
+/** The DOM side of tolerant alignment: the target's ordinal among the
+ * document's scanned same-key elements (same tag + decoded attribute set,
+ * in document order) and that census's total. Elements the edit removed
+ * (the flatten case: scanned children inside the edited element) no longer
+ * resolve and simply do not count. Shared by tolerantPatch and the
+ * twin-hiding alignment (final fix 2026-12-15). */
+function tolerantOrdinalAndTotal(
+  dom: Document,
+  elements: EditableElement[],
+  targetSelector: string,
+  targetTag: string,
+  targetKey: string,
+): { ordinal: number; total: number } {
+  let ordinal = 0;
+  let total = 0;
+  for (const element of elements) {
+    const node = dom.querySelector(element.selector);
+    if (!node || node.tagName.toLowerCase() !== targetTag || elementAttributeKey(node) !== targetKey)
+      continue;
+    total += 1;
+    if (element.selector === targetSelector) ordinal = total - 1;
+  }
+  return { ordinal, total };
+}
+
+/**
+ * Tolerant second resort for surgical edits: locate the element by tag +
+ * decoded attribute set (the k-th tolerant match in document order) and
+ * patch only that span. A patch is returned ONLY when it is PROVEN by the
+ * same two-part proof every committed splice passes (provesPatch, final
+ * fix 2026-12-15): the patched source must re-parse to exactly the edited
+ * document — doctype, Document-level comments, whole documentElement
+ * serialization, not just the scanned elements (review 2026-12-15,
+ * finding 1: the old element-only check could not see text nodes or
+ * unscanned neighbors a mis-measured span swallowed, so content was
+ * silently lost or duplicated; the source span can cover bytes the DOM
+ * does not attribute to the edited element — an auto-closed `<p>`, a
+ * self-closed non-void tag, a `<p>` inside a script string) — and must
+ * keep every byte outside the real `<html>…</html>` verbatim (a patch
+ * that ate a trailing comment used to pass: the comment is invisible to
+ * the documentElement serialization). Any doubt returns null and the
+ * caller runs the whole-document fallback, which never loses content.
+ */
+function tolerantPatch(
+  sourceHtml: string,
+  dom: Document,
+  elements: EditableElement[],
+  targetSelector: string,
+  targetKey: string,
+  replacement: string,
+): string | null {
+  const targetIndex = elements.findIndex((entry) => entry.selector === targetSelector);
+  if (targetIndex < 0) return null;
+  const targetNode = dom.querySelector(targetSelector);
+  if (!targetNode) return null;
+  const targetTag = targetNode.tagName.toLowerCase();
+  // The k-th tolerant match: the target is preceded, in document order, by
+  // every scanned element with the same pre-edit tag + attribute key.
+  const { ordinal } = tolerantOrdinalAndTotal(dom, elements, targetSelector, targetTag, targetKey);
+  // The k-th tolerant match's source span (inlined from findTolerantSpan,
+  // audit 2026-12-17 item 14 — single call site). Null when there is no
+  // k-th match or it never closes.
+  const span = tolerantSpans(sourceHtml, targetTag, targetKey)[ordinal] ?? null;
+  if (!span) return null;
+  const patched = `${sourceHtml.slice(0, span.start)}${replacement}${sourceHtml.slice(span.end)}`;
+  return provesPatch(patched, dom, sourceHtml) ? patched : null;
 }

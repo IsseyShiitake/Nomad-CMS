@@ -301,7 +301,7 @@ describe('DomHtmlParser sibling adoption', () => {
 </html>
 `;
 
-  it('an inserted image adopts class and sizing from the sibling it joins', () => {
+  it('an inserted image adopts class and the loading hint from the sibling it joins', () => {
     const doc = parser.parse(GALLERY_FIXTURE, 'generic');
     const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
 
@@ -312,9 +312,11 @@ describe('DomHtmlParser sibling adoption', () => {
       insertTag: 'img',
     });
     expect(outcome.error).toBeNull();
-    // Class and image sizing come from the template sibling; src stays the placeholder.
+    // Class and the loading/decoding hints come from the template sibling;
+    // width/height described the OLD image and are not copied (audit
+    // 2026-12-17); src stays the placeholder.
     expect(outcome.document?.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="" class="tile" width="200" height="200" loading="lazy">',
+      '<img src="/images/placeholder.png" alt="" class="tile" loading="lazy">',
     );
   });
 
@@ -383,8 +385,9 @@ describe('DomHtmlParser sibling adoption', () => {
       insertTag: 'img',
     });
     expect(outcome.error).toBeNull();
+    // width/height stay behind with the old image (audit 2026-12-17).
     expect(outcome.document?.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="" class="big" width="800" height="600">',
+      '<img src="/images/placeholder.png" alt="" class="big">',
     );
   });
 
@@ -504,6 +507,49 @@ describe('DomHtmlParser fallback serialization', () => {
   });
 });
 
+describe('DomHtmlParser fallback serialization finds the real <html> boundaries (review 2026-12-15, finding 2)', () => {
+  /** edit-text on the first editable element; the duplicate `class` attribute
+   * makes the element unlocatable (the DOM drops the duplicate), forcing the
+   * whole-document fallback. */
+  const editViaFallback = (source: string, value: string): string => {
+    const doc = parser.parse(source, 'editable');
+    const target = doc.elements[0]!;
+    const outcome = parser.apply(doc, {
+      elementId: target.id,
+      type: 'edit-text',
+      value,
+    });
+    expect(outcome.error).toBeNull();
+    return outcome.document!.sourceHtml;
+  };
+
+  it('keeps a leading comment that itself contains <html>', () => {
+    const committed = editViaFallback(
+      '<!-- about <html> template -->\n<html><body><p data-editable class="a" class="b">text</p></body></html>',
+      'New',
+    );
+    // The comment survives byte-for-byte, the file holds exactly one
+    // <html>…</html> pair, and nothing leaks in after </html>.
+    expect(committed).toBe(
+      '<!-- about <html> template -->\n<html><head></head><body><p data-editable="" class="a">New</p></body></html>',
+    );
+  });
+
+  it('keeps a trailing comment that itself contains </html>', () => {
+    const committed = editViaFallback(
+      '<html><body><p data-editable class="a" class="b">text</p></body></html>\n<!-- footer </html> marker -->',
+      'New',
+    );
+    // The trailing \n inside the body is the DOM's own serialization: the
+    // parser moves whitespace after </html> into the body, so the spliced
+    // document element carries it. The comment itself survives verbatim
+    // after </html>, and nothing else leaks in.
+    expect(committed).toBe(
+      '<html><head></head><body><p data-editable="" class="a">New</p>\n</body></html>\n<!-- footer </html> marker -->',
+    );
+  });
+});
+
 describe('DomHtmlParser inline-markup flag', () => {
   it('marks elements containing links or emphasis, and clears the flag after an edit', () => {
     const source = `<body><p>Call <a href="tel:1">123</a> now</p><p>Plain</p></body>`;
@@ -575,9 +621,12 @@ describe('DomHtmlParser occurrence disambiguation (audit 2026-11-15)', () => {
     );
   });
 
-  it('falls back to re-serialization only when identical elements are formatted differently', () => {
-    // Two identical-in-DOM paragraphs, one written bare in the source — the
-    // occurrence map is unsound, so the fallback must kick in.
+  it('patches the FIRST twin tolerantly when identical elements are formatted differently', () => {
+    // Two identical-in-DOM paragraphs, one written bare in the source: the
+    // single spelled occurrence of the serialized needle belongs to the
+    // twin, so the verbatim candidate fails the whole-document proof and
+    // the tolerant resort patches the FIRST element's own span. The twin
+    // keeps its written attribute form and the trailing newline survives.
     const mixed = `<body><p data-editable>Same</p><p data-editable="">Same</p></body>\n`;
     const doc = parser.parse(mixed, 'editable');
     const first = doc.elements[0]!;
@@ -588,8 +637,101 @@ describe('DomHtmlParser occurrence disambiguation (audit 2026-11-15)', () => {
       value: 'Changed',
     });
     expect(outcome.error).toBeNull();
-    // No assertion on the exact form: the fallback's output is DOM-normalized.
-    expect(outcome.document?.sourceHtml).toContain('Changed');
+    expect(outcome.document?.sourceHtml).toBe(
+      '<body><p data-editable="">Changed</p><p data-editable="">Same</p></body>\n',
+    );
+    // The FIRST element is the one that changed.
+    const reloaded = parser.parse(outcome.document!.sourceHtml, 'editable');
+    expect(reloaded.elements[0]!.textContent).toBe('Changed');
+    expect(reloaded.elements[1]!.textContent).toBe('Same');
+  });
+
+  it('a <template> twin makes the ordinal mismatch reach the fallback — content stays correct', () => {
+    // The template's paragraph matches tolerantly in the SOURCE scan but is
+    // absent from the DOM census (template content is not scanned), so the
+    // ordinal can never align: the whole-document fallback runs. A
+    // fallback, never wrong content — the second REAL paragraph is the one
+    // that changes.
+    const source = `<body><template><p data-editable>Same</p></template><p data-editable>Same</p><p data-editable>Same</p></body>`;
+    const doc = parser.parse(source, 'editable');
+    const secondReal = doc.elements[1]!;
+
+    const outcome = parser.apply(doc, {
+      elementId: secondReal.id,
+      type: 'edit-text',
+      value: 'Changed',
+    });
+    expect(outcome.error).toBeNull();
+    const reloaded = parser.parse(outcome.document!.sourceHtml, 'editable');
+    expect(reloaded.elements.map((e) => e.textContent)).toEqual(['Same', 'Changed']);
+  });
+});
+
+describe('DomHtmlParser content-identical twins in different attribute forms (final fix 2026-12-15)', () => {
+  // One element written bare, its content-identical twin written with an
+  // empty-valued attribute: the target's serialized needle is spelled in
+  // the source exactly once — at the TWIN. Every operation must land on
+  // the FIRST element, never on the twin.
+  const TWINS = `<body><p data-editable>Same</p><p data-editable="">Same</p></body>`;
+
+  it('edits the FIRST twin when the twin is written in a different attribute form', () => {
+    const doc = parser.parse(TWINS, 'editable');
+    const first = doc.elements[0]!;
+
+    const outcome = parser.apply(doc, {
+      elementId: first.id,
+      type: 'edit-text',
+      value: 'Changed',
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document?.sourceHtml).toBe(
+      '<body><p data-editable="">Changed</p><p data-editable="">Same</p></body>',
+    );
+  });
+
+  it('deletes the FIRST twin when the twin is written in a different attribute form', () => {
+    const doc = parser.parse(TWINS, 'editable');
+    const first = doc.elements[0]!;
+
+    const outcome = parser.apply(doc, { elementId: first.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    // The bytes that survive are the TWIN's (`=""`) — the bare first
+    // element is the one removed.
+    expect(outcome.document?.sourceHtml).toBe('<body><p data-editable="">Same</p></body>');
+  });
+
+  it('inserts below the FIRST twin when the twin is written in a different attribute form', () => {
+    const doc = parser.parse(TWINS, 'editable');
+    const first = doc.elements[0]!;
+
+    const outcome = parser.apply(doc, {
+      elementId: first.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'p',
+    });
+    expect(outcome.error).toBeNull();
+    // The new paragraph lands directly AFTER the first element: order
+    // [Same, New p, Same], never [Same, Same, New p].
+    const reloaded = parser.parse(outcome.document!.sourceHtml, 'editable');
+    expect(reloaded.elements.map((e) => e.textContent)).toEqual(['Same', 'New p', 'Same']);
+  });
+
+  it('inserts above the FIRST twin when the twin is written in a different attribute form', () => {
+    const doc = parser.parse(TWINS, 'editable');
+    const first = doc.elements[0]!;
+
+    const outcome = parser.apply(doc, {
+      elementId: first.id,
+      type: 'insert-above',
+      value: null,
+      insertTag: 'p',
+    });
+    expect(outcome.error).toBeNull();
+    // The new paragraph lands directly BEFORE the first element: order
+    // [New p, Same, Same], never [Same, New p, Same].
+    const reloaded = parser.parse(outcome.document!.sourceHtml, 'editable');
+    expect(reloaded.elements.map((e) => e.textContent)).toEqual(['New p', 'Same', 'Same']);
   });
 });
 
@@ -670,7 +812,7 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     expect(figures).toHaveLength(3);
     expect(html.match(/<img src="images\/a\.png"/g)).toHaveLength(1);
     expect(html).toContain(
-      '<img src="/images/placeholder.png" alt="" class="thumb" width="400" height="300" loading="lazy">',
+      '<img src="/images/placeholder.png" alt="" class="thumb" loading="lazy">',
     );
     // The clone follows the anchor cell.
     const anchorEnd = html.indexOf('images/a.png');
@@ -812,6 +954,676 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     expect(html).toContain('<img src="/images/placeholder.png"');
     const placeholderIdx = html.indexOf('/images/placeholder.png');
     expect(html.slice(0, placeholderIdx).lastIndexOf('<li')).toBeGreaterThan(-1);
+  });
+});
+
+describe('DomHtmlParser cell detection climbs wrappers (audit 2026-12-17, image-only cells)', () => {
+  const LINKED_FIGURE_GRID = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure><a href="images/a.png"><img src="images/a.png" class="thumb" loading="lazy" decoding="async"></a></figure>
+    <figure><a href="images/b.png"><img src="images/b.png" class="thumb" loading="lazy" decoding="async"></a></figure>
+  </div>
+</body></html>`;
+
+  it('a grid of linked figure cells gets a NEW figure cell (the new img is not inside the old link)', () => {
+    const doc = parser.parse(LINKED_FIGURE_GRID, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // Three figure cells now — the clone joined as a sibling cell.
+    expect((html.match(/<figure>/g) ?? []).length).toBe(3);
+
+    const committed = new DOMParser().parseFromString(html, 'text/html');
+    const placeholder = committed.querySelector('img[src="/images/placeholder.png"]');
+    expect(placeholder).not.toBeNull();
+    // The fresh image sits in its OWN cell — one that does not hold the old
+    // photo — never inside the anchor's link, which keeps only the old image.
+    const anchorLink = committed.querySelector('a[href="images/a.png"]')!;
+    expect(anchorLink.querySelector('img[src="images/a.png"]')).not.toBeNull();
+    expect(anchorLink.contains(placeholder)).toBe(false);
+    const cell = placeholder!.closest('figure')!;
+    expect(cell.querySelector('img[src="images/a.png"]')).toBeNull();
+    // The clone follows the anchor cell.
+    expect(cell.previousElementSibling).toBe(anchorLink.closest('figure'));
+  });
+
+  const PICTURE_FIGURE_GRID = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure><picture><source srcset="images/a.avif" type="image/avif"><img src="images/a.png" class="thumb" loading="lazy" decoding="async"></picture></figure>
+    <figure><picture><source srcset="images/b.avif" type="image/avif"><img src="images/b.png" class="thumb" loading="lazy" decoding="async"></picture></figure>
+  </div>
+</body></html>`;
+
+  it('a grid of figure>picture>source cells gets a new figure cell', () => {
+    const doc = parser.parse(PICTURE_FIGURE_GRID, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect((html.match(/<figure>/g) ?? []).length).toBe(3);
+
+    const committed = new DOMParser().parseFromString(html, 'text/html');
+    const placeholder = committed.querySelector('img[src="/images/placeholder.png"]')!;
+    // The fresh image lives in its own figure cell, outside the OLD picture.
+    const cell = placeholder.closest('figure')!;
+    expect(cell.querySelector('img[src="images/a.png"]')).toBeNull();
+    const oldPicture = committed.querySelector('picture source[srcset="images/a.avif"]')!
+      .closest('picture')!;
+    expect(oldPicture.contains(placeholder)).toBe(false);
+  });
+
+  it('a card holding only <div class="media"><img></div> climbs one level to the card cell', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="cards">
+    <div class="card"><div class="media"><img src="images/a.png" class="thumb" loading="lazy" decoding="async"></div></div>
+    <div class="card"><div class="media"><img src="images/b.png" class="thumb" loading="lazy" decoding="async"></div></div>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // Three CARD cells now — the clone is a card, not a bare img in .media.
+    expect((html.match(/<div class="card">/g) ?? []).length).toBe(3);
+    const committed = new DOMParser().parseFromString(html, 'text/html');
+    const placeholder = committed.querySelector('img[src="/images/placeholder.png"]')!;
+    const cell = placeholder.closest('.card')!;
+    expect(cell.querySelector('img[src="images/a.png"]')).toBeNull();
+    // The anchor's own media wrapper keeps the old image only.
+    const anchorMedia = committed.querySelector('.card .media img[src="images/a.png"]')!
+      .closest('.media')!;
+    expect(anchorMedia.contains(placeholder)).toBe(false);
+  });
+
+  it('a card holding a title, a paragraph and a link keeps today\'s behaviour (bare sibling insert in the wrapper)', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="cards">
+    <div class="card"><h2>Title one</h2><p>Copy one</p><a href="images/a.png"><img src="images/a.png" class="thumb"></a></div>
+    <div class="card"><h2>Title two</h2><p>Copy two</p><a href="images/b.png"><img src="images/b.png" class="thumb"></a></div>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    // A text card is never cloned wholesale: still two cards, the new image
+    // lands beside the old one inside the wrapper.
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace(
+        '<a href="images/a.png"><img src="images/a.png" class="thumb"></a>',
+        '<a href="images/a.png"><img src="images/a.png" class="thumb"><img src="/images/placeholder.png" alt="" class="thumb"></a>',
+      ),
+    );
+    expect((outcome.document!.sourceHtml.match(/<div class="card">/g) ?? []).length).toBe(2);
+  });
+
+  it('a wrapper holding two images still gets a bare sibling insert', () => {
+    const source = `<!doctype html>
+<html><body>
+  <ul class="tiles">
+    <li><img src="images/a.png" class="tile"><img src="images/a2.png" class="tile"></li>
+    <li><img src="images/b.png" class="tile"><img src="images/b2.png" class="tile"></li>
+  </ul>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    // The cell holds a DIFFERENT number of images (two): a row container,
+    // not a unit — the new image joins as a bare sibling, as today.
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace(
+        '<img src="images/a.png" class="tile"><img src="images/a2.png" class="tile">',
+        '<img src="images/a.png" class="tile"><img src="/images/placeholder.png" alt="" class="tile"><img src="images/a2.png" class="tile">',
+      ),
+    );
+    expect((outcome.document!.sourceHtml.match(/<li>/g) ?? []).length).toBe(2);
+  });
+});
+
+describe('DomHtmlParser cloned cell hygiene (audit 2026-12-17)', () => {
+  const LIGHTBOX_GRID = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure id="cell-a"><a href="images/a.png" data-lightbox="gallery" data-full="images/a.png"><img src="images/a.png" class="thumb" loading="lazy" decoding="async"></a></figure>
+    <figure id="cell-b"><a href="images/b.png" data-lightbox="gallery" data-full="images/b.png"><img src="images/b.png" class="thumb" loading="lazy" decoding="async"></a></figure>
+  </div>
+</body></html>`;
+
+  it('the clone carries no duplicate id', () => {
+    const doc = parser.parse(LIGHTBOX_GRID, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect((html.match(/id="cell-a"/g) ?? []).length).toBe(1);
+    expect((html.match(/id="cell-b"/g) ?? []).length).toBe(1);
+  });
+
+  it("the clone's link loses href and image-path data-* but keeps data-lightbox", () => {
+    const doc = parser.parse(LIGHTBOX_GRID, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // The anchor's own link keeps its href; only one link href remains per path.
+    expect((html.match(/href="images\/a\.png"/g) ?? []).length).toBe(1);
+    // Only the anchor cell and the untouched second cell keep data-full.
+    expect((html.match(/data-full=/g) ?? []).length).toBe(2);
+
+    const committed = new DOMParser().parseFromString(html, 'text/html');
+    const cloneLink = committed.querySelector('img[src="/images/placeholder.png"]')!
+      .closest('a')!;
+    expect(cloneLink.hasAttribute('href')).toBe(false);
+    expect(cloneLink.getAttribute('data-lightbox')).toBe('gallery');
+  });
+
+  it('the anchor cell is untouched', () => {
+    const doc = parser.parse(LIGHTBOX_GRID, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toContain(
+      '<figure id="cell-a"><a href="images/a.png" data-lightbox="gallery" data-full="images/a.png"><img src="images/a.png" class="thumb" loading="lazy" decoding="async"></a></figure>',
+    );
+  });
+
+  it('no figcaption in the clone (the anchor cell keeps its copy)', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure><img src="images/a.png" class="thumb" loading="lazy" decoding="async"><figcaption>Cap one</figcaption></figure>
+    <figure><img src="images/b.png" class="thumb" loading="lazy" decoding="async"><figcaption>Cap two</figcaption></figure>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // Anchor cell and untouched second cell keep their captions; the
+    // clone's stale copy is gone.
+    expect((html.match(/<figcaption>/g) ?? []).length).toBe(2);
+    expect(html).toContain('Cap one');
+    // The fresh cell holds exactly one image and no caption text.
+    const committed = new DOMParser().parseFromString(html, 'text/html');
+    const cloneCell = committed.querySelector('img[src="/images/placeholder.png"]')!
+      .closest('figure')!;
+    expect(cloneCell.querySelector('figcaption')).toBeNull();
+  });
+
+  it('a row of two <picture> cells (no figure wrapper) commits a new picture cell with no <source>', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="row">
+    <picture><source srcset="images/a.avif" type="image/avif"><img src="images/a.png" class="thumb" loading="lazy" decoding="async"></picture>
+    <picture><source srcset="images/b.avif" type="image/avif"><img src="images/b.png" class="thumb" loading="lazy" decoding="async"></picture>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // The two originals keep their sources; the clone's stale <source>
+    // (which would keep showing the OLD photo) is gone.
+    expect((html.match(/<source /g) ?? []).length).toBe(2);
+    expect(html).toContain('<picture><img src="/images/placeholder.png"');
+  });
+});
+
+describe('DomHtmlParser bare attributes inside the anchor cell (audit 2026-12-17)', () => {
+  const BARE_CELL_SOURCE = `<!doctype html>
+<html><body>
+  <META CHARSET=utf-8>
+  <p>&copy; Acme</p>
+  <ul class="tiles">
+    <li><img data-editable src="images/one.png"></li>
+    <li><img data-editable src="images/two.png"></li>
+  </ul>
+</body></html>`;
+
+  const QUOTED_CELL_SOURCE = BARE_CELL_SOURCE.replaceAll('data-editable', 'data-editable=""');
+
+  it('a cell whose image carries a bare data-editable commits surgically', () => {
+    const doc = parser.parse(BARE_CELL_SOURCE, 'editable');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // The author's bytes survive verbatim: the uppercase bare <META> and
+    // the &copy; entity prove no whole-document re-serialization happened.
+    expect(html).toContain('<META CHARSET=utf-8>');
+    expect(html).toContain('&copy;');
+    // Only the new cell was added.
+    expect(html).toBe(
+      BARE_CELL_SOURCE.replace(
+        '    <li><img data-editable src="images/one.png"></li>',
+        '    <li><img data-editable src="images/one.png"></li>\n    <li><img src="/images/placeholder.png" alt="" data-editable=""></li>',
+      ),
+    );
+  });
+
+  it('the quoted control still commits surgically', () => {
+    const doc = parser.parse(QUOTED_CELL_SOURCE, 'editable');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect(html).toContain('<META CHARSET=utf-8>');
+    expect(html).toContain('&copy;');
+    expect(html).toBe(
+      QUOTED_CELL_SOURCE.replace(
+        '    <li><img data-editable="" src="images/one.png"></li>',
+        '    <li><img data-editable="" src="images/one.png"></li>\n    <li><img src="/images/placeholder.png" alt="" data-editable=""></li>',
+      ),
+    );
+  });
+
+  it('a cell with four bare attribute names still falls back (cap kept)', () => {
+    const source = BARE_CELL_SOURCE.replace(
+      '<li><img data-editable src="images/one.png"></li>',
+      '<li data-cell><img data-editable data-zoom data-thumb src="images/one.png"></li>',
+    );
+    const doc = parser.parse(source, 'editable');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    // Four distinct empty-valued names exceed MAX_BARE_ATTRIBUTES: no
+    // variants, so the whole-document (lossless) fallback re-serializes.
+    expect(outcome.document!.sourceHtml).toContain('<meta charset="utf-8">');
+    expect(outcome.document!.sourceHtml).not.toContain('<META CHARSET=utf-8>');
+  });
+});
+
+describe('DomHtmlParser delete removes the image-only cell (audit 2026-12-17)', () => {
+  it('an image-only cell is removed whole', () => {
+    const source = `<!doctype html>
+<html><body>
+  <ul class="tiles">
+    <li><img src="images/one.png"></li>
+    <li><img src="images/two.png"></li>
+  </ul>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    // The empty husk cell must not survive: the whole li goes.
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace('    <li><img src="images/one.png"></li>\n', ''),
+    );
+  });
+
+  it('an image-only cell with a figcaption is removed whole', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure><img src="images/a.png" class="thumb"><figcaption>Cap one</figcaption></figure>
+    <figure><img src="images/b.png" class="thumb"><figcaption>Cap two</figcaption></figure>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect(html).not.toContain('Cap one');
+    expect(html).toContain('Cap two');
+    expect((html.match(/<figure>/g) ?? []).length).toBe(1);
+  });
+
+  it('a linked figure cell is removed whole', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure><a href="images/a.png"><img src="images/a.png" class="thumb"></a></figure>
+    <figure><a href="images/b.png"><img src="images/b.png" class="thumb"></a></figure>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect(html).not.toContain('href="images/a.png"');
+    expect((html.match(/<figure>/g) ?? []).length).toBe(1);
+  });
+
+  it('a figure>picture>source cell is removed whole', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="grid">
+    <figure><picture><source srcset="images/a.avif" type="image/avif"><img src="images/a.png" class="thumb"></picture></figure>
+    <figure><picture><source srcset="images/b.avif" type="image/avif"><img src="images/b.png" class="thumb"></picture></figure>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect(html).not.toContain('images/a.avif');
+    expect((html.match(/<figure>/g) ?? []).length).toBe(1);
+  });
+
+  it('a card with a title, a paragraph and a link loses only its image', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="cards">
+    <div class="card"><h2>Title one</h2><p>Copy one</p><a href="images/a.png"><img src="images/a.png" class="thumb"></a></div>
+    <div class="card"><h2>Title two</h2><p>Copy two</p><a href="images/b.png"><img src="images/b.png" class="thumb"></a></div>
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    // A text card is never deleted as a cell: only the image goes.
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace('<img src="images/a.png" class="thumb">', ''),
+    );
+    expect(outcome.document!.sourceHtml).toContain('Title one');
+    expect(outcome.document!.sourceHtml).toContain('Copy one');
+  });
+
+  it('a row container holding two images loses only the img', () => {
+    const source = `<!doctype html>
+<html><body>
+  <ul class="tiles">
+    <li><img src="images/a.png"><img src="images/a2.png"></li>
+    <li><img src="images/b.png"><img src="images/b2.png"></li>
+  </ul>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace('<img src="images/a.png">', ''),
+    );
+    expect((outcome.document!.sourceHtml.match(/<li>/g) ?? []).length).toBe(2);
+  });
+
+  it('a bare row of images loses only the img', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="row">
+    <img src="images/a.png" class="tile">
+    <img src="images/b.png" class="tile">
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, { elementId: firstImg.id, type: 'delete', value: null });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace('    <img src="images/a.png" class="tile">\n', ''),
+    );
+    expect(outcome.document!.sourceHtml).toContain('images/b.png');
+  });
+});
+
+describe('DomHtmlParser replace-image drops stale <source> (audit 2026-12-17)', () => {
+  const PICTURE_SOURCE = `<!doctype html>
+<html><body>
+  <picture><source srcset="images/a.avif" type="image/avif"><img src="/old.png" srcset="old.jpg 1x" sizes="100vw" alt="hero"></picture>
+</body></html>`;
+
+  it('removes the picture sources when a different src is set', () => {
+    const doc = parser.parse(PICTURE_SOURCE, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: 'images/cat.jpg',
+    });
+    expect(outcome.error).toBeNull();
+    const committed = outcome.document!.sourceHtml;
+    expect(committed).toContain('src="images/cat.jpg"');
+    // The <source> describes the OLD image's variants and outranks src in
+    // every browser — it must go with the replace, like the img's own
+    // srcset/sizes.
+    expect(committed).not.toContain('<source');
+    expect(committed).not.toContain('srcset');
+    expect(committed).not.toContain('sizes=');
+    expect(committed).toContain('alt="hero"');
+  });
+
+  it('leaves the sources when the replace carries the current src', () => {
+    const doc = parser.parse(PICTURE_SOURCE, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: img.src!,
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toBe(PICTURE_SOURCE);
+  });
+
+  it('leaves the sources when the src is cleared', () => {
+    const doc = parser.parse(PICTURE_SOURCE, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: '',
+    });
+    expect(outcome.error).toBeNull();
+    const committed = outcome.document!.sourceHtml;
+    expect(committed).toContain('src=""');
+    expect(committed).toContain('<source srcset="images/a.avif" type="image/avif">');
+  });
+
+  it('an img outside a picture is unchanged apart from its own src', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div><img src="/old.png" alt="x"></div>
+  <p>keep</p>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: 'images/cat.jpg',
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document!.sourceHtml).toBe(
+      source.replace('<img src="/old.png" alt="x">', '<img src="images/cat.jpg" alt="x">'),
+    );
+  });
+});
+
+describe('DomHtmlParser replace-image inside <picture> commits surgically (2026-12-18, ruling 1 follow-up)', () => {
+  const AUTHORED_PICTURE_SOURCE = `<!doctype html>
+<html><body>
+  <META CHARSET=utf-8>
+  <p>&copy; Acme</p>
+  <picture><source srcset="images/a.avif" type="image/avif"><img src="/old.png" alt="hero"></picture>
+</body></html>`;
+
+  it("keeps the author's bytes outside the picture when the sources are dropped", () => {
+    const doc = parser.parse(AUTHORED_PICTURE_SOURCE, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: 'images/cat.jpg',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    // The stale <source> is gone (audit 2026-12-17, item 5) ...
+    expect(html).not.toContain('<source');
+    // ... and the author's own bytes elsewhere prove no whole-document
+    // re-serialization happened: the fallback would write the bare <META>
+    // as <meta charset="utf-8"> and the &copy; entity as the character.
+    expect(html).toContain('<META CHARSET=utf-8>');
+    expect(html).toContain('&copy;');
+    expect(html).toBe(
+      AUTHORED_PICTURE_SOURCE.replace(
+        '<picture><source srcset="images/a.avif" type="image/avif"><img src="/old.png" alt="hero"></picture>',
+        '<picture><img src="images/cat.jpg" alt="hero"></picture>',
+      ),
+    );
+  });
+
+  it('patches the right picture when two identical pictures are on the page', () => {
+    const source = `<!doctype html>
+<html><body>
+  <META CHARSET=utf-8>
+  <picture><source srcset="images/a.avif" type="image/avif"><img src="/old.png" alt="hero"></picture>
+  <picture><source srcset="images/a.avif" type="image/avif"><img src="/old.png" alt="hero"></picture>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const imgs = doc.elements.filter((e) => e.tagName === 'img');
+
+    const outcome = parser.apply(doc, {
+      elementId: imgs[1]!.id,
+      type: 'replace-image',
+      value: 'images/cat.jpg',
+    });
+    expect(outcome.error).toBeNull();
+    const html = outcome.document!.sourceHtml;
+    expect(html).toContain('<META CHARSET=utf-8>');
+    expect(html).toBe(
+      source.replace(
+        '  <picture><source srcset="images/a.avif" type="image/avif"><img src="/old.png" alt="hero"></picture>\n</body>',
+        '  <picture><img src="images/cat.jpg" alt="hero"></picture>\n</body>',
+      ),
+    );
+  });
+});
+
+describe('DomHtmlParser image adoption drops width/height (audit 2026-12-17)', () => {
+  it('the new img adopts class, loading and decoding but not width/height', () => {
+    const source = `<!doctype html>
+<html><body>
+  <div class="row">
+    <img src="images/a.png" class="tile" width="200" height="200" loading="lazy" decoding="async">
+    <img src="images/b.png" class="tile" width="200" height="200" loading="lazy" decoding="async">
+  </div>
+</body></html>`;
+    const doc = parser.parse(source, 'generic');
+    const firstImg = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: firstImg.id,
+      type: 'insert-below',
+      value: null,
+      insertTag: 'img',
+    });
+    expect(outcome.error).toBeNull();
+    // The copied dimensions described the OLD photo; a different image has
+    // its own aspect ratio — the new img carries none.
+    expect(outcome.document!.sourceHtml).toContain(
+      '<img src="/images/placeholder.png" alt="" class="tile" loading="lazy" decoding="async">',
+    );
+    const fresh = new DOMParser()
+      .parseFromString(outcome.document!.sourceHtml, 'text/html')
+      .querySelector('img[src="/images/placeholder.png"]')!;
+    expect(fresh.hasAttribute('width')).toBe(false);
+    expect(fresh.hasAttribute('height')).toBe(false);
+    expect(fresh.getAttribute('class')).toBe('tile');
+    expect(fresh.getAttribute('loading')).toBe('lazy');
+    expect(fresh.getAttribute('decoding')).toBe('async');
   });
 });
 
@@ -1118,5 +1930,283 @@ describe('DomHtmlParser replace-image drops stale srcset (audit 2026-12-14, T7)'
     expect(committed).toContain('src=""');
     expect(committed).toContain('srcset="photo.jpg 1x, photo@2x.jpg 2x"');
     expect(committed).toContain('sizes=');
+  });
+});
+
+describe('DomHtmlParser tolerant element location (audit 2026-12-14, T6)', () => {
+  const T6_SOURCE = `<!doctype html>
+<!-- Built by hand — do not reformat -->
+<html lang="en">
+<head><meta charset='utf-8'><title>T</title></head>
+<body>
+  <p>&copy; Acme Studio</p>
+  <img data-editable src='/old.png' />
+</body>
+</html>
+<!-- trailing comment -->
+`;
+
+  it('patches only the img tag when the source is written with single quotes, " />" and entities', () => {
+    const doc = parser.parse(T6_SOURCE, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'replace-image',
+      value: 'images/cat.jpg',
+    });
+    expect(outcome.error).toBeNull();
+
+    // jsdom's serialization of the edited img (bare data-editable becomes
+    // data-editable="", double quotes) replaces exactly the old tag's span.
+    const expected = T6_SOURCE.replace(
+      `<img data-editable src='/old.png' />`,
+      '<img data-editable="" src="images/cat.jpg">',
+    );
+    expect(outcome.document?.sourceHtml).toBe(expected);
+  });
+
+  it('patches each of two same-attribute elements written with different quoting in its own place', () => {
+    const source = `<body>
+  <p class='intro' data-editable>Alpha</p>
+  <p class='intro' data-editable>Beta</p>
+</body>`;
+    const doc = parser.parse(source, 'editable');
+    const first = doc.elements[0]!;
+
+    const firstEdit = parser.apply(doc, {
+      elementId: first.id,
+      type: 'edit-text',
+      value: 'Gamma',
+    });
+    expect(firstEdit.error).toBeNull();
+    // Only the FIRST paragraph's span changed; the second keeps its single quotes.
+    expect(firstEdit.document?.sourceHtml).toBe(`<body>
+  <p class="intro" data-editable="">Gamma</p>
+  <p class='intro' data-editable>Beta</p>
+</body>`);
+
+    const second = firstEdit.document!.elements[1]!;
+    const secondEdit = parser.apply(firstEdit.document!, {
+      elementId: second.id,
+      type: 'edit-text',
+      value: 'Delta',
+    });
+    expect(secondEdit.error).toBeNull();
+    // The k-th tolerant match (k=1) is the second paragraph — the first stays untouched.
+    expect(secondEdit.document?.sourceHtml).toBe(`<body>
+  <p class="intro" data-editable="">Gamma</p>
+  <p class="intro" data-editable="">Delta</p>
+</body>`);
+  });
+
+  it('a page the tolerant matcher cannot decide on still falls back losslessly outside <html>', () => {
+    // The second paragraph's duplicate class attribute makes its source tag
+    // unmatchable (the DOM drops the duplicate), so the matcher cannot
+    // locate it — the whole-document fallback runs and must keep everything
+    // outside the document element verbatim.
+    const source = `<!doctype html>
+<!-- Header comment -->
+<html><body>
+  <p data-editable class="a">One</p>
+  <p data-editable class="a" class="ghost">Two</p>
+</body></html>
+<!-- Footer comment -->
+`;
+    const doc = parser.parse(source, 'editable');
+    const second = doc.elements.find((e) => e.textContent === 'Two')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: second.id,
+      type: 'edit-text',
+      value: 'Changed',
+    });
+    expect(outcome.error).toBeNull();
+    const committed = outcome.document!.sourceHtml;
+    expect(committed).toContain('Changed');
+    // Lossless outside <html>: doctype and both comments survive verbatim.
+    expect(committed).toContain('<!doctype html>');
+    expect(committed).toContain('<!-- Header comment -->');
+    expect(committed).toContain('<!-- Footer comment -->');
+  });
+});
+
+describe('DomHtmlParser tolerant patch must prove whole-document equivalence (review 2026-12-15, finding 1)', () => {
+  /** Non-overlapping occurrence count, for exactly-once assertions. */
+  const countIn = (haystack: string, needle: string): number =>
+    haystack.split(needle).length - 1;
+
+  /** edit-text on the first editable element of `source`; returns the committed HTML. */
+  const editFirst = (source: string, value: string): string => {
+    const doc = parser.parse(source, 'editable');
+    const target = doc.elements[0]!;
+    const outcome = parser.apply(doc, {
+      elementId: target.id,
+      type: 'edit-text',
+      value,
+    });
+    expect(outcome.error).toBeNull();
+    return outcome.document!.sourceHtml;
+  };
+
+  it('keeps content the parser moved out of the edited element (a <div> closes the <p>)', () => {
+    const committed = editFirst(
+      '<html><body><p data-editable class="a">text <div>block</div> tail</p></body></html>',
+      'NEW TEXT',
+    );
+    // The div and the tail text are NOT part of the edited p in the DOM,
+    // but the tolerant span covered them; only a whole-document proof can
+    // refuse such a patch. Both must survive exactly once.
+    expect(countIn(committed, '<div>block</div>')).toBe(1);
+    expect(countIn(committed, ' tail')).toBe(1);
+    expect(countIn(committed, 'NEW TEXT')).toBe(1);
+  });
+
+  it('keeps a list and trailing text that closed the edited paragraph', () => {
+    const committed = editFirst(
+      '<html><body><p data-editable>intro <ul><li>one</li></ul> outro</p></body></html>',
+      'NEW',
+    );
+    expect(countIn(committed, '<ul><li>one</li></ul>')).toBe(1);
+    expect(countIn(committed, ' outro')).toBe(1);
+    expect(countIn(committed, 'NEW')).toBe(1);
+  });
+
+  it('never duplicates text when a self-closed non-void tag was written in the source', () => {
+    const committed = editFirst('<body>\n  <p data-editable />Hello</p>\n</body>', 'World');
+    expect(countIn(committed, 'World')).toBe(1);
+    expect(committed).not.toContain('Hello');
+    // Exactly one </p> — the real close of the edited paragraph, no stray
+    // duplicate end tag left behind.
+    expect(countIn(committed, '</p>')).toBe(1);
+  });
+
+  it('keeps neighbors when a raw-text <p> inside a script string poisons depth matching', () => {
+    const committed = editFirst(
+      `<body>\n<p class='a' data-editable>Hello<script>var x = "<p>";</script></p>\n<div class="keep">IMPORTANT</div>\n<p>tail</p>\n</p>\n</body>`,
+      'New',
+    );
+    // The <p> inside the script string must never be counted as a nested
+    // tag: the span may not swallow the div and the tail paragraph.
+    expect(countIn(committed, '<div class="keep">IMPORTANT</div>')).toBe(1);
+    expect(countIn(committed, '<p>tail</p>')).toBe(1);
+    expect(countIn(committed, 'New')).toBe(1);
+  });
+
+  it('still patches the same input verbatim when the attributes are double-quoted (no regression)', () => {
+    // With double quotes the element's attribute-form variant needle is
+    // found in the source verbatim and the tolerant path never runs —
+    // the edit must keep landing surgically.
+    const committed = editFirst(
+      `<body>\n<p class="a" data-editable>Hello<script>var x = "<p>";</script></p>\n<div class="keep">IMPORTANT</div>\n<p>tail</p>\n</p>\n</body>`,
+      'New',
+    );
+    expect(countIn(committed, '<div class="keep">IMPORTANT</div>')).toBe(1);
+    expect(countIn(committed, '<p>tail</p>')).toBe(1);
+    expect(committed).toContain('<p class="a" data-editable="">New</p>');
+  });
+});
+
+describe('DomHtmlParser tolerant patch keeps bytes outside the document element (final fix 2026-12-15)', () => {
+  /** edit-text on the first editable element of `source`; returns the committed HTML. */
+  const editFirst = (source: string, value: string): string => {
+    const doc = parser.parse(source, 'editable');
+    const target = doc.elements[0]!;
+    const outcome = parser.apply(doc, {
+      elementId: target.id,
+      type: 'edit-text',
+      value,
+    });
+    expect(outcome.error).toBeNull();
+    return outcome.document!.sourceHtml;
+  };
+
+  it('the tolerant patch may not silently drop bytes outside the document element', () => {
+    // The div's tolerant span reaches past the auto-closed `</body></html>`,
+    // and a trailing comment sits after the real `</html>`. A proof that
+    // compares only documentElement.outerHTML cannot see that comment and
+    // accepted a patch that deleted it; the two-part proof must refuse the
+    // patch and take the lossless fallback instead.
+    const committed = editFirst(
+      '<html><body><div data-editable><p>x</p></body></html><!-- c --></div>',
+      'NEW',
+    );
+    expect(committed).toBe(
+      '<html><head></head><body><div data-editable="">NEW</div></body></html><!-- c --></div>',
+    );
+  });
+
+  it('the well-formed control still commits surgically with the comment intact', () => {
+    const committed = editFirst(
+      '<html><body><div data-editable><p>x</p></div></body></html><!-- c -->',
+      'NEW',
+    );
+    expect(committed).toBe(
+      '<html><body><div data-editable="">NEW</div></body></html><!-- c -->',
+    );
+  });
+});
+
+describe('DomHtmlParser alt text (audit 2026-12-14, accessibility)', () => {
+  it('sets alt on an img and reports it on the element', () => {
+    const source = `<body><img src="a.png"></body>`;
+    const doc = parser.parse(source, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+    expect(img.alt).toBeNull();
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'edit-alt',
+      value: 'A red door',
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document?.sourceHtml).toBe(
+      `<body><img src="a.png" alt="A red door"></body>`,
+    );
+    expect(outcome.document?.elements.find((e) => e.tagName === 'img')?.alt).toBe('A red door');
+  });
+
+  it('keeps an empty value as the alt attribute (never removes it)', () => {
+    const source = `<body><img src="a.png" alt="Old"></body>`;
+    const doc = parser.parse(source, 'generic');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'edit-alt',
+      value: '',
+    });
+    expect(outcome.error).toBeNull();
+    expect(outcome.document?.sourceHtml).toBe(`<body><img src="a.png" alt=""></body>`);
+    expect(outcome.document?.elements.find((e) => e.tagName === 'img')?.alt).toBe('');
+  });
+
+  it('errors on a non-image element', () => {
+    const doc = parser.parse(`<body><p>Text</p></body>`, 'generic');
+    const p = doc.elements[0]!;
+    const outcome = parser.apply(doc, {
+      elementId: p.id,
+      type: 'edit-alt',
+      value: 'Not allowed',
+    });
+    expect(outcome.error).toBe('Alt text is only available for images.');
+  });
+
+  it('patches only the img tag in a single-quoted source (tolerant location)', () => {
+    const source = `<!doctype html>\n<!-- note -->\n<html><body>\n  <p>&copy; Acme</p>\n  <img data-editable src='/old.png' />\n</body></html>\n`;
+    const doc = parser.parse(source, 'editable');
+    const img = doc.elements.find((e) => e.tagName === 'img')!;
+
+    const outcome = parser.apply(doc, {
+      elementId: img.id,
+      type: 'edit-alt',
+      value: 'Studio portrait',
+    });
+    expect(outcome.error).toBeNull();
+    // The entity, the comment and the single quotes elsewhere survive; only
+    // the img tag gained its alt.
+    expect(outcome.document?.sourceHtml).toBe(
+      `<!doctype html>\n<!-- note -->\n<html><body>\n  <p>&copy; Acme</p>\n  <img data-editable="" src="/old.png" alt="Studio portrait">\n</body></html>\n`,
+    );
   });
 });
