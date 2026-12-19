@@ -89,6 +89,29 @@ describe('HostingPlatformsCard', () => {
     expect(screen.getByLabelText('Account ID')).not.toBeNull();
   });
 
+  it('sends one disconnect on a double-click and disables the button meanwhile (review 2026-12-19, finding 16)', async () => {
+    vi.mocked(listDeployConnections).mockResolvedValue([OAUTH_CONNECTION]);
+    vi.mocked(getPlatformOAuthStatus).mockResolvedValue([]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(disconnectPlatform).mockImplementation(async () => {
+      await gate;
+    });
+
+    renderCard();
+    const disconnect = (await screen.findByRole('button', { name: 'Disconnect' })) as HTMLButtonElement;
+    fireEvent.click(disconnect);
+    // A second click while the first request is still in flight.
+    fireEvent.click(disconnect);
+
+    expect(vi.mocked(disconnectPlatform)).toHaveBeenCalledTimes(1);
+    expect(disconnect.disabled).toBe(true);
+    release();
+    await waitFor(() => expect(vi.mocked(disconnectPlatform)).toHaveBeenCalledTimes(1));
+  });
+
   it('starts the OAuth login and navigates to the authorize URL', async () => {
     vi.mocked(listDeployConnections).mockResolvedValue([]);
     vi.mocked(getPlatformOAuthStatus).mockResolvedValue([
