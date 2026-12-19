@@ -444,6 +444,8 @@ describe('EditorView shrink note (audit follow-up, D9)', () => {
     fireEvent.change(picker, {
       target: { files: [new File([new Uint8Array(3 * 1024 * 1024)], 'photo.jpg', { type: 'image/jpeg' })] },
     });
+    // Task 3: oversize picks are probed asynchronously before they are queued.
+    await waitFor(() => expect(screen.getByText('photo.jpg')).not.toBeNull());
 
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
