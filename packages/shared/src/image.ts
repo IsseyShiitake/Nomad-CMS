@@ -35,8 +35,11 @@ export interface ImageAsset {
  * 404 on the live site). Server-side the double-quoted and single-quoted
  * attribute forms are both rejected; see findPlaceholderContent in the
  * repositories route.
+ * The path is deliberately unlike anything a site would have. The earlier
+ * `/images/placeholder.png` is a common lazy-load filler name, and a page
+ * that really used it could never be saved (review 2026-12-19, finding 9).
  */
-export const CMS_PLACEHOLDER_IMAGE_SRC = '/images/placeholder.png';
+export const CMS_PLACEHOLDER_IMAGE_SRC = '/__cms-placeholder__.png';
 
 /** Result of uploading an image to a repository. */
 export interface UploadImageResult {

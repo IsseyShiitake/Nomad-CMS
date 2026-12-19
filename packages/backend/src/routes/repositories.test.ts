@@ -735,15 +735,22 @@ describe('server-side placeholder guard (audit 2026-11-15)', () => {
   }
 
   it('rejects a save still carrying the placeholder image src (double-quoted)', async () => {
-    const response = await putContent('<p>Hi</p><img src="/images/placeholder.png" alt="">');
+    const response = await putContent('<p>Hi</p><img src="/__cms-placeholder__.png" alt="">');
     expect(response.status).toBe(422);
     expect((await errorBody(response)).error?.code).toBe('placeholder_image');
   });
 
   it('rejects the single-quoted attribute form too', async () => {
-    const response = await putContent("<img src='/images/placeholder.png' alt=''>");
+    const response = await putContent("<img src='/__cms-placeholder__.png' alt=''>");
     expect(response.status).toBe(422);
     expect((await errorBody(response)).error?.code).toBe('placeholder_image');
+  });
+
+  it('accepts a real site file that happens to be named placeholder.png (review 2026-12-19, finding 9)', async () => {
+    // /images/placeholder.png is a common lazy-load filler name; the editor's
+    // marker moved to a path no site uses, so this page is ordinary content.
+    const response = await putContent('<p>Hi</p><img src="/images/placeholder.png" alt="">');
+    expect(response.status).toBe(200);
   });
 
   it('rejects a save still carrying untouched insert text', async () => {

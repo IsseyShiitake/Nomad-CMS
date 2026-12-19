@@ -248,7 +248,7 @@ describe('InMemoryEditorController save guards', () => {
     // Element ids re-qualify with :nth-of-type once a same-tag sibling is
     // added, so locate the inserted image by its placeholder src.
     const inserted = controller.document!.elements.find(
-      (e) => e.src === '/images/placeholder.png',
+      (e) => e.src === '/__cms-placeholder__.png',
     )!;
     controller.registerImageUpload(
       inserted.id,
@@ -713,7 +713,7 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
     controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
     const doc = controller.document!;
-    const fresh = doc.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const fresh = doc.elements.find((e) => e.src === '/__cms-placeholder__.png')!;
     controller.registerImageUpload(fresh.id, file('cat.jpg'));
     const del = controller.applyEdit({
       elementId: fresh.id, type: 'delete', value: null,
@@ -726,14 +726,14 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     expect(savePage).toHaveBeenCalledTimes(1);
     const committed = vi.mocked(savePage).mock.calls[0]![3];
     expect(committed).not.toContain('images/cat.jpg');
-    expect(committed).not.toContain('/images/placeholder.png');
+    expect(committed).not.toContain('/__cms-placeholder__.png');
   });
 
   it('T1-undo: insert, pick, delete, undo — the save uploads the file once', async () => {
     const controller = await loadedController(PAGE_FIXTURE);
     const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
     controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
-    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const fresh = controller.document!.elements.find((e) => e.src === '/__cms-placeholder__.png')!;
     controller.registerImageUpload(fresh.id, file('cat.jpg'));
     controller.applyEdit({ elementId: fresh.id, type: 'delete', value: null });
     controller.undo();
@@ -748,7 +748,7 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     const controller = await loadedController(PAGE_FIXTURE);
     const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
     controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
-    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const fresh = controller.document!.elements.find((e) => e.src === '/__cms-placeholder__.png')!;
     controller.registerImageUpload(fresh.id, file('cat.jpg'));
     controller.undo();
 
@@ -757,19 +757,19 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     expect(savePage).toHaveBeenCalledTimes(1);
     const committed = vi.mocked(savePage).mock.calls[0]![3];
     expect(committed).not.toContain('images/cat.jpg');
-    expect(committed).not.toContain('/images/placeholder.png');
+    expect(committed).not.toContain('/__cms-placeholder__.png');
   });
 
   it('T2-redo: a re-inserted element is fresh — no queued file follows it', async () => {
     const controller = await loadedController(PAGE_FIXTURE);
     const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
     controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
-    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const fresh = controller.document!.elements.find((e) => e.src === '/__cms-placeholder__.png')!;
     const freshUid = fresh.uid;
     controller.registerImageUpload(fresh.id, file('cat.jpg'));
     controller.undo();
     controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
-    const redo = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const redo = controller.document!.elements.find((e) => e.src === '/__cms-placeholder__.png')!;
     expect(redo.uid).not.toBe(freshUid);
 
     await controller.save();
@@ -824,7 +824,7 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     const controller = await loadedController(PAGE_FIXTURE);
     const img = controller.document!.elements.find((e) => e.tagName === 'img')!;
     controller.applyEdit({ elementId: img.id, type: 'insert-below', value: null, insertTag: 'img' });
-    const fresh = controller.document!.elements.find((e) => e.src === '/images/placeholder.png')!;
+    const fresh = controller.document!.elements.find((e) => e.src === '/__cms-placeholder__.png')!;
 
     await controller.save();
     expect(controller.saveError).toBe('placeholder_image');
