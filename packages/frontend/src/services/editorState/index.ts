@@ -223,10 +223,9 @@ export class InMemoryEditorController implements EditorController {
   /**
    * Flatten risks recorded at EDIT time: an element whose pre-edit state had
    * flattenable children (inline markup or structural content) and whose
-   * text was changed. Keyed by the id AT EDIT TIME and carrying its own
-   * tagName/preview, the record survives the id shifts that later
-   * insert/delete operations cause — the old save-time id matching missed
-   * exactly those elements (audit 2026-11-15).
+   * text was changed. Keyed by the element's position-independent uid and
+   * carrying its own tagName/preview, the record survives the id shifts that
+   * later insert/delete operations cause.
    */
   private flattenRisks = new Map<string, FlattenRisk>();
 
@@ -345,12 +344,12 @@ export class InMemoryEditorController implements EditorController {
     const risksBefore = new Map(this.flattenRisks);
     const pendingBefore = new Map(this.pendingImageUploads);
     const committedBefore = new Map(this.committedImagePaths);
-    if (operation.type === 'delete') {
+    if (operation.type === 'delete' && target) {
       // A deleted element's flatten risk must not keep firing the save
       // confirmation for content that no longer exists (N4, false positive).
-      this.flattenRisks.delete(operation.elementId);
+      this.flattenRisks.delete(target.uid);
     } else if (operation.type === 'edit-text' && target?.containsMarkup) {
-      this.flattenRisks.set(operation.elementId, {
+      this.flattenRisks.set(target.uid, {
         tagName: target.tagName,
         preview: (target.textContent ?? '').slice(0, 60),
       });
