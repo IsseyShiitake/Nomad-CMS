@@ -137,4 +137,14 @@ describe('RepoTile tier-2 repo render', () => {
     expect(srcdoc).not.toContain('http-equiv="refresh"');
     expect(srcdoc).toContain('Redirect page');
   });
+
+  it('frames a site on its own domain directly — no preflight can reach it (review 2026-12-19, finding 11)', async () => {
+    renderTile(repo({ homepage: 'https://example.com' }));
+
+    await waitFor(() => {
+      expect(document.querySelector('iframe.repo-thumb__iframe')?.getAttribute('src')).toBe(
+        'https://example.com/',
+      );
+    });
+  });
 });

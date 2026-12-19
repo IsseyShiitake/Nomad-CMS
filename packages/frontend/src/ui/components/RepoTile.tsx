@@ -202,13 +202,20 @@ export function RepoTile(props: {
     else setFailed(true);
   }, [candidateIdx, candidates.length, repoTried]);
 
-  // Preflight the candidate before framing it: the preview proxy (or the
-  // direct site) answers 404 for unpublished sites, and without this check
-  // the iframe would happily "screenshot" the error page.
+  // Preflight only the same-origin proxy URL before framing it: the proxy
+  // answers 404 for unpublished sites, and without this check the iframe
+  // would happily "screenshot" the error page. A candidate framed directly
+  // cannot be preflighted — the page's security policy (connect-src 'self')
+  // blocks a fetch to another site — so it is framed as it is and the 9s
+  // timeout moves on from a dead host (review 2026-12-19, finding 11).
   useEffect(() => {
     if (!inView || failed || frameSrc || repoTried) return;
     let cancelled = false;
     const src = previewSrc(thumbnailUrl);
+    if (src === thumbnailUrl) {
+      setFrameSrc(src);
+      return;
+    }
     // credentials: 'include' matters for the split-domain case (the preview
     // route is session-gated); same-origin requests carry cookies anyway.
     fetch(src, { cache: 'force-cache', credentials: 'include' }).then(
