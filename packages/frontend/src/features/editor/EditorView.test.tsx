@@ -453,6 +453,61 @@ describe('EditorView shrink note (audit follow-up, D9)', () => {
   });
 });
 
+describe('EditorView save lock (review 2026-12-19)', () => {
+  const ADMIN_SESSION = {
+    user: { id: 1, login: 'octocat', name: null, avatarUrl: null },
+    kind: 'admin' as const,
+    repoLock: null,
+  };
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.mocked(getSession).mockReset();
+    vi.mocked(getPage).mockReset();
+    vi.mocked(savePage).mockReset();
+    vi.mocked(getDeployLinks).mockReset();
+    vi.mocked(getDeployRun).mockReset();
+    vi.mocked(publishRepository).mockReset();
+    vi.mocked(listImages).mockReset();
+    vi.mocked(uploadImage).mockReset();
+  });
+
+  it('disables every element control while a save is in flight and re-enables them after', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', sha: 'sha-1', updatedAt: null,
+      content: '<!doctype html><html><head></head><body><h1>Hello</h1></body></html>' });
+    vi.mocked(listImages).mockResolvedValue([]);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+    let finishSave!: (value: never) => void;
+    vi.mocked(savePage).mockImplementationOnce(() => new Promise<never>((resolve) => { finishSave = resolve; }));
+    const { container } = renderEditorViewInRouter(
+      <>
+        <I18nProvider>
+          <AuthProvider>
+            <EditorView
+              owner="octocat"
+              repo="site"
+              path="index.html"
+              backTo="/pages"
+              backLabel="Pages"
+            />
+          </AuthProvider>
+        </I18nProvider>
+      </>,
+    );
+    const textarea = await waitFor(() => { const el = container.querySelector('textarea'); expect(el).not.toBeNull(); return el!; });
+    fireEvent.change(textarea, { target: { value: 'Changed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(savePage).toHaveBeenCalledTimes(1));
+    const panel = textarea.closest('fieldset') as HTMLFieldSetElement | null;
+    expect(panel?.disabled).toBe(true);
+    finishSave({ success: true, sha: 'sha-2', error: null } as never);
+    await waitFor(() => expect(panel?.disabled).toBe(false));
+  });
+});
+
 /** Renders children under a memory router at /editor (useBlocker requires a data router). */
 function renderEditorViewInRouter(children: ReactNode) {
   const router = createMemoryRouter(

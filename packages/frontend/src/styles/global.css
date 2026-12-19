@@ -1347,6 +1347,13 @@ a {
   background: currentColor;
 }
 
+.editor__list-set {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
 .editor__list {
   list-style: none;
   margin: 0;
