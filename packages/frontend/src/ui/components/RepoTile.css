@@ -197,7 +197,7 @@ button.repo-thumb:focus-visible .repo-thumb__open {
 .repo-thumb__updated {
   font-family: var(--font-mono);
   font-size: 10px;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 /* --- Banner size: picture strip only --------------------------------------- */

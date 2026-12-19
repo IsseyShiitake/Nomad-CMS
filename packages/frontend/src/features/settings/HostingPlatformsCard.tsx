@@ -183,6 +183,7 @@ export function HostingPlatformsCard() {
                 type="password"
                 className="hosting-input hosting-input--token"
                 placeholder={m.deploy.tokenLabel}
+                aria-label={m.deploy.tokenLabel}
                 value={tokens[platform]}
                 autoComplete="off"
                 onChange={(event) =>
@@ -194,6 +195,7 @@ export function HostingPlatformsCard() {
                   type="text"
                   className="hosting-input hosting-input--account"
                   placeholder={m.deploy.accountIdLabel}
+                  aria-label={m.deploy.accountIdLabel}
                   value={accountIds[platform]}
                   autoComplete="off"
                   onChange={(event) =>

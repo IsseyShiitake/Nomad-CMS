@@ -65,7 +65,7 @@
   left: 11px;
   width: 15px;
   height: 15px;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
   pointer-events: none;
 }
 
