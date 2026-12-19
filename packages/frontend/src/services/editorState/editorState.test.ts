@@ -989,6 +989,69 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     expect(committed).not.toContain('images/first.jpg');
   });
 
+  it('T5-repick after a failed save: undo brings the later pick back without the old path', async () => {
+    const uploads: string[] = [];
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: {
+        uploadImage: async (_owner, _repo, upload: File) => {
+          uploads.push(upload.name);
+          return { path: `images/${upload.name}`, name: upload.name, size: 10, mimeType: 'image/jpeg', sha: `sha-${upload.name}`, updatedAt: null };
+        },
+        listImages: async () => [],
+      },
+    });
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', content: PAGE_FIXTURE, sha: 'sha-1', updatedAt: null });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.loadPage('index.html', 'generic');
+    controller.registerImageUpload(imgOf(controller).id, file('first.jpg'));
+    vi.mocked(savePage).mockRejectedValueOnce(new ApiClientError(502, 'upstream', 'GitHub had a bad moment'));
+    await controller.save();
+    expect(controller.saveError).not.toBeNull();
+    controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'Changed' });
+    controller.registerImageUpload(imgOf(controller).id, file('second.jpg'));
+    controller.undo();
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    expect(uploads).toEqual(['first.jpg', 'second.jpg']);
+    const committed = vi.mocked(savePage).mock.calls.at(-1)![3];
+    expect(committed).toContain('images/second.jpg');
+    expect(committed).not.toContain('images/first.jpg');
+  });
+
+  it('T5-cancel after a failed save: the cached path comes back with its own photo', async () => {
+    const uploads: string[] = [];
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: {
+        uploadImage: async (_owner, _repo, upload: File) => {
+          uploads.push(upload.name);
+          return { path: `images/${upload.name}`, name: upload.name, size: 10, mimeType: 'image/jpeg', sha: `sha-${upload.name}`, updatedAt: null };
+        },
+        listImages: async () => [],
+      },
+    });
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', content: PAGE_FIXTURE, sha: 'sha-1', updatedAt: null });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.loadPage('index.html', 'generic');
+    controller.registerImageUpload(imgOf(controller).id, file('first.jpg'));
+    vi.mocked(savePage).mockRejectedValueOnce(new ApiClientError(502, 'upstream', 'GitHub had a bad moment'));
+    await controller.save();
+    expect(controller.saveError).not.toBeNull();
+    controller.applyEdit({ elementId: imgOf(controller).id, type: 'replace-image', value: 'images/repo.jpg' });
+    controller.undo();
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    expect(uploads).toEqual(['first.jpg']);
+    const committed = vi.mocked(savePage).mock.calls.at(-1)![3];
+    expect(committed).toContain('images/first.jpg');
+    expect(committed).not.toContain('images/repo.jpg');
+  });
+
   it('T5-cancel: undoing a manual replace-image brings the cancelled photo back', async () => {   // test C (characterization)
     const controller = await loadedController(PAGE_FIXTURE);
     controller.registerImageUpload(imgOf(controller).id, file('cat.jpg'));
