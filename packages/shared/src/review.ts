@@ -25,6 +25,12 @@ export interface ReviewPullRequest {
   clientId: string | null;
   /** The client access label, when the access still exists. */
   label: string | null;
+  /**
+   * Head commit at listing time — the version the admin reviews. Approve
+   * sends it back, so the merge refuses a newer head (409 `review_stale`).
+   * Empty when GitHub gave no sha; an empty value pins nothing.
+   */
+  headSha: string;
 }
 
 /** Result of an approve (merge) action. */

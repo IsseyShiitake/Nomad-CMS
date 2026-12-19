@@ -214,7 +214,7 @@ export function SettingsPage() {
     setIsApproving(true);
     setError(null);
     try {
-      const result = await mergeReviewPullRequest(pull.owner, pull.repo, pull.number);
+      const result = await mergeReviewPullRequest(pull.owner, pull.repo, pull.number, pull.headSha);
       // Reload FIRST (load() clears the banner), then surface the failure —
       // the old order let the reload erase the warning (audit 2026-12-14).
       await load();
@@ -222,9 +222,14 @@ export function SettingsPage() {
         setError(m.settings.reviewApprovePublishFailed);
       }
     } catch (error) {
-      // Only a real conflict gets the resolve-on-GitHub explanation;
-      // anything else is a transient failure worth a plain retry.
-      if (error instanceof ApiClientError && error.code === 'review_conflict') {
+      if (error instanceof ApiClientError && error.code === 'review_stale') {
+        // The client saved a newer version: reload so the queue shows it,
+        // and let the next approve pin that version instead.
+        await load();
+        setError(m.settings.reviewApproveStale);
+      } else if (error instanceof ApiClientError && error.code === 'review_conflict') {
+        // Only a real conflict gets the resolve-on-GitHub explanation;
+        // anything else is a transient failure worth a plain retry.
         setError(m.settings.reviewApproveFailed);
       } else {
         setError(m.settings.actionFailed);

@@ -293,6 +293,63 @@ describe('GitHubClient.updatePullRequestBranch', () => {
     const body = JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)) as Record<string, unknown>;
     expect('expected_head_sha' in body).toBe(false);
   });
+
+  it('sends expected_head_sha when a head is given (review 2026-12-19, finding 7)', async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ message: 'Updating' }), { status: 202 }));
+
+    const client = new GitHubClient('ghp_test');
+    await client.updatePullRequestBranch('octocat', 'site', 7, 'a'.repeat(40));
+
+    const body = JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)) as Record<string, unknown>;
+    expect(body).toEqual({ expected_head_sha: 'a'.repeat(40) });
+  });
+});
+
+describe('GitHubClient.mergePullRequest and getCommitParents (review 2026-12-19, finding 7)', () => {
+  let fetchSpy: Mock;
+
+  beforeEach(() => {
+    fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('pins the merge to a head sha when one is given', async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ merged: true }), { status: 200 }));
+
+    const client = new GitHubClient('ghp_test');
+    await client.mergePullRequest('octocat', 'site', 7, 'a'.repeat(40));
+
+    const body = JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)) as Record<string, unknown>;
+    expect(body).toEqual({ merge_method: 'merge', sha: 'a'.repeat(40) });
+  });
+
+  it('sends no sha when none is given', async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ merged: true }), { status: 200 }));
+
+    const client = new GitHubClient('ghp_test');
+    await client.mergePullRequest('octocat', 'site', 7);
+
+    const body = JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)) as Record<string, unknown>;
+    expect(body).toEqual({ merge_method: 'merge' });
+  });
+
+  it('reads the parents of one commit', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ sha: 'c', parents: [{ sha: 'a' }, { sha: 'b' }] }), {
+        status: 200,
+      }),
+    );
+
+    const client = new GitHubClient('ghp_test');
+    const parents = await client.getCommitParents('octocat', 'site', 'c');
+
+    expect(parents).toEqual(['a', 'b']);
+    expect(String(fetchSpy.mock.calls[0]![0])).toContain('/repos/octocat/site/commits/c');
+  });
 });
 
 describe('GitHubClient.uploadImage base64 encoding (audit 2026-12-14)', () => {

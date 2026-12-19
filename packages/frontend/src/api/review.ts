@@ -14,15 +14,20 @@ export async function listReviewPullRequests(): Promise<ReviewPullRequest[]> {
   return apiRequest<ReviewPullRequest[]>('/api/review', {});
 }
 
-/** Approves a change: merges its pull request and triggers production deploys. */
+/**
+ * Approves a change: merges its pull request and triggers production deploys.
+ * `headSha` is the version the admin saw (the queue item's `headSha`); a
+ * newer head on GitHub answers 409 `review_stale` and merges nothing.
+ */
 export async function mergeReviewPullRequest(
   owner: string,
   repo: string,
   number: number,
+  headSha: string,
 ): Promise<ReviewMergeResult> {
   return apiRequest<ReviewMergeResult>(
     `/api/review/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${number}/merge`,
-    { method: 'POST' },
+    { method: 'POST', body: JSON.stringify({ headSha }) },
   );
 }
 
