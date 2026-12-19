@@ -60,6 +60,9 @@ export function PagesPage() {
   // contents error and vice versa). Each load clears only its own slot.
   const [pagesError, setPagesError] = useState<string | null>(null);
   const [contentsError, setContentsError] = useState<string | null>(null);
+  // True while a folder's listing is on its way: an empty listing means
+  // nothing until it lands (review 2026-12-19, finding 16).
+  const [contentsLoading, setContentsLoading] = useState(false);
 
   // Search filtering.
   const [searchQuery, setSearchQuery] = useState('');
@@ -124,12 +127,14 @@ export function PagesPage() {
 
   // Load directory contents at the current path. Re-runs on directory
   // navigation without toggling the page-level spinner. The listing is
-  // cleared while loading, and a failed folder load leaves no stale files.
+  // cleared while loading and no "empty repository" note shows meanwhile;
+  // a failed folder load leaves no stale files.
   const loadContents = useCallback(async () => {
     if (!isAuthenticated) return;
     const requestId = ++contentsRequestRef.current;
     setContents([]);
     setContentsError(null);
+    setContentsLoading(true);
     try {
       const result = await listContents(owner, repo, currentPath);
       if (requestId !== contentsRequestRef.current) return;
@@ -138,6 +143,8 @@ export function PagesPage() {
       if (requestId !== contentsRequestRef.current) return;
       setContents([]);
       setContentsError(m.pages.contentsFailed);
+    } finally {
+      if (requestId === contentsRequestRef.current) setContentsLoading(false);
     }
   }, [owner, repo, currentPath, isAuthenticated, m]);
 
@@ -334,7 +341,8 @@ export function PagesPage() {
               )}
 
               {contents.length === 0 ? (
-                <p className="page-status">{m.pages.emptyRepo}</p>
+                // No verdict while a folder's listing is still on its way.
+                contentsLoading ? null : <p className="page-status">{m.pages.emptyRepo}</p>
               ) : directories.length === 0 && showFiles.length === 0 ? (
                 <p className="page-status">{m.pages.onlyPages}</p>
               ) : null}
