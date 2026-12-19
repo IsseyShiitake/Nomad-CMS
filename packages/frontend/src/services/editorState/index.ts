@@ -460,10 +460,11 @@ export class InMemoryEditorController implements EditorController {
    *   2. Apply the new srcs to the document, serialize, and commit
    *      the HTML with the message "CMS: Updated {path}".
    *
-   * On success the file SHA is refreshed and a queue entry leaves only when
-   * the attempt actually uploaded that same file. On failure (upload or
-   * merge conflict) the error is surfaced and the document is left untouched
-   * so the user can retry.
+   * On success the file SHA is refreshed. A queue entry leaves when the attempt
+   * uploaded that same file, or when its image has left the page (a stale
+   * entry is skipped, then cleared). On failure (upload or merge conflict) the
+   * error is surfaced and the document is left untouched so the user can
+   * retry.
    */
   /**
    * Save blockers: inserted content still in its template state. A committed

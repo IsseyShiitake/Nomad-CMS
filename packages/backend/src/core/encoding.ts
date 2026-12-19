@@ -24,7 +24,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** Decodes a base64 string to raw bytes; the per-byte callback form costs about 100× more CPU. */
+/** Decodes a base64 string to raw bytes; the per-byte callback form costs about 30× more CPU. */
 export function base64ToBytes(value: string): Uint8Array {
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
