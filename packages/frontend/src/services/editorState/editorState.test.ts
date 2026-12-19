@@ -864,6 +864,7 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'First' });
     const parked = parkSave();
     const saving = controller.save();
+    expect(controller.isSaving).toBe(true);
     const typed = controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'First and more' });
     expect(typed.error).toBeNull();
     expect(h1Of(controller).textContent).toBe('First');        // the keystroke never entered the document
@@ -878,6 +879,7 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'First' });
     const parked = parkSave();
     const saving = controller.save();
+    expect(controller.isSaving).toBe(true);
     controller.registerImageUpload(imgOf(controller).id, file('pic.jpg'));   // picked while GitHub commits
     parked.resolve({ success: true, sha: 'sha-2', error: null } as never);
     await saving;
@@ -909,6 +911,8 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     await controller.loadPage('index.html', 'generic');
     controller.registerImageUpload(imgOf(controller).id, file('first.jpg'));
     const saving = controller.save();                          // parks inside the upload of first.jpg
+    expect(controller.isSaving).toBe(true);
+    expect(uploads).toEqual(['first.jpg']);
     controller.registerImageUpload(imgOf(controller).id, file('second.jpg'));
     releaseUpload();
     await saving;
