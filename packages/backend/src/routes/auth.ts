@@ -597,8 +597,11 @@ export const authRoutes = {
       // Refresh the browser cookie's max-age so an active session does not
       // expire client-side while the server-side TTL is being slid.
       // Client sessions also report the LIVE review-mode flag (an admin
-      // toggle applies on the next page load, not just at sign-in).
+      // toggle applies on the next page load, not just at sign-in). The
+      // language is live too (review 2026-12-19, finding 16): it used to be
+      // the sign-in snapshot, so a change waited for the next sign-in.
       let reviewRequired: boolean | null = null;
+      let language = session.language ?? null;
       if ((session.kind ?? 'admin') === 'client') {
         // One shared rule (D3): clientId present, record alive, not revoked
         // by record or guard, not predating a password reset. A legacy client
@@ -612,12 +615,13 @@ export const authRoutes = {
           return json(null);
         }
         reviewRequired = live.requireApproval === true;
+        language = live.language ?? null;
       }
       const info: SessionInfo = {
         user: session.user,
         kind: session.kind ?? 'admin',
         repoLock: session.repoLock ?? null,
-        language: session.language ?? null,
+        language,
         clientId: session.clientId ?? null,
         reviewRequired,
       };
