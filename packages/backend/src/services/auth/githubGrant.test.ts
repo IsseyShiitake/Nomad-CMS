@@ -221,7 +221,7 @@ describe('GitHubGrantStore', () => {
     expect(result?.accessToken).toBe('gho_dummy-b');
   });
 
-  it('rejected refresh with no rotation removes the grant and returns null', async () => {
+  it('rejected refresh with no rotation leaves the grant and returns null (review 2026-12-19, finding 8)', async () => {
     const grants = new GitHubGrantStore(kv, KEY);
     await grants.save('octocat', {
       accessToken: 'gho_dummy-a',
@@ -240,7 +240,11 @@ describe('GitHubGrantStore', () => {
       clientSecret: 'secret',
     });
     expect(result).toBeNull();
-    expect(await grants.load('octocat')).toBeNull();
+    // A rejected refresh proves nothing about the STORED record: it may be
+    // a loser of a concurrent rotation reading a stale copy. The record is
+    // left (same ruling as the daily cron, audit 2026-12-17 item 11); its
+    // TTL or the next sign-in removes it.
+    expect(await grants.load('octocat')).not.toBeNull();
   });
 
   it('serves cached token on transient failure while still valid', async () => {
@@ -300,13 +304,13 @@ describe('GitHubGrantStore', () => {
     expect(result).toBeNull();
   });
 
-  it('rejected refresh with a stale reread removes the grant and returns null', async () => {
-    // Pins the orchestrator review ruling (2026-11-17): when a concurrent
-    // rotation is not yet visible in KV, the recovery re-read observes the
-    // stale grant and the rejected refresh routes into remove(), deleting
-    // whatever the winner wrote. Accepted: backed sessions fail closed at
-    // their next hard expiry (≤ 8 h) and recover via the admin signing in
-    // again. A mock KV has no lag, so "stale reread" here is the
+  it('rejected refresh with a stale reread leaves the grant and returns null (review 2026-12-19, finding 8)', async () => {
+    // Supersedes the 2026-11-17 ruling: when a concurrent rotation is not
+    // yet visible in KV, the recovery re-read observes the stale grant and
+    // the rejected refresh used to delete whatever the winner wrote — the
+    // admin was signed out at the next hard expiry. The request path now
+    // leaves the record, as the daily cron has since audit 2026-12-17 item
+    // 11. A mock KV has no lag, so "stale reread" here is the
     // unchanged-grant case; the test pins the routing, not the lag.
     // Seed values flow from the rotatedResponse fixture helper rather than
     // new literals; none of them are asserted by this test.
@@ -332,7 +336,7 @@ describe('GitHubGrantStore', () => {
       clientSecret: 'secret',
     });
     expect(result).toBeNull();
-    expect(await grants.load('octocat')).toBeNull();
+    expect(await grants.load('octocat')).not.toBeNull();
   });
 });
 

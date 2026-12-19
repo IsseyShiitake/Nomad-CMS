@@ -9,7 +9,7 @@
 
 import { decryptSecret, encryptSecret, importAesKey } from './crypto';
 import type { GitHubTokenPair } from './oauth';
-import { RefreshTokenRejectedError, refreshGitHubToken } from './oauth';
+import { refreshGitHubToken } from './oauth';
 
 /** GitHub OAuth client credentials for refresh calls. */
 export interface GitHubOAuthConfig {
@@ -94,11 +94,6 @@ export class GitHubGrantStore {
     }
   }
 
-  /** Removes the grant (dead refresh chain). */
-  async remove(login: string): Promise<void> {
-    await this.kv.delete(`${GRANT_PREFIX}${login}`);
-  }
-
   /** Returns a fresh access token via the grant, refreshing if near expiry. */
   async resolveFreshAccessToken(
     login: string,
@@ -114,7 +109,7 @@ export class GitHubGrantStore {
       const pair = await refreshGitHubToken(oauth.clientId, oauth.clientSecret, grant.refreshToken);
       await this.save(login, pair);
       return { accessToken: pair.accessToken, accessExpiresAt: pair.accessExpiresAt };
-    } catch (e) {
+    } catch {
       const reread = await this.load(login);
       if (
         reread &&
@@ -123,10 +118,11 @@ export class GitHubGrantStore {
       ) {
         return { accessToken: reread.accessToken, accessExpiresAt: reread.accessExpiresAt };
       }
-      if (e instanceof RefreshTokenRejectedError) {
-        await this.remove(login);
-        return null;
-      }
+      // A rejected refresh deletes nothing (review 2026-12-19, finding 8):
+      // this request may be the loser of a concurrent rotation reading a
+      // stale copy, as the daily cron already assumes (audit 2026-12-17,
+      // item 11). A dead record is expired by its TTL or replaced by the
+      // next sign-in; until then it costs one failed GitHub call per use.
       return Date.now() < (grant.accessExpiresAt ?? Infinity)
         ? { accessToken: grant.accessToken, accessExpiresAt: grant.accessExpiresAt }
         : null;
