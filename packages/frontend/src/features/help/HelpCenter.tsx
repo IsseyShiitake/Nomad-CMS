@@ -5,9 +5,14 @@ import { useI18n } from '@/i18n';
 /**
  * Help center modal.
  *
- * Two tabs: a step-by-step getting-started guide and an HTML-terms
- * glossary. Content comes from the translated dictionaries so both
- * tabs follow the active locale.
+ * Two views — a step-by-step getting-started guide and an HTML-terms
+ * glossary — switched by buttons that report their pressed state. Content
+ * comes from the translated dictionaries so both views follow the active
+ * locale.
+ *
+ * The tab roles were dropped (review 2026-12-19, finding 13): a tablist
+ * without tabpanels, arrow-key handling and `aria-controls` is worse for
+ * assistive technology than plain pressed buttons.
  */
 export function HelpCenter({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { m } = useI18n();
@@ -16,11 +21,10 @@ export function HelpCenter({ open, onClose }: { open: boolean; onClose: () => vo
   return (
     <Modal open={open} title={m.help.title} onClose={onClose}>
       <div className="help-center">
-        <div className="help-center__tabs" role="tablist" aria-label={m.help.title}>
+        <div className="help-center__tabs" role="group" aria-label={m.help.title}>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'start'}
+            aria-pressed={tab === 'start'}
             className={`help-center__tab${tab === 'start' ? ' help-center__tab--active' : ''}`}
             onClick={() => setTab('start')}
           >
@@ -28,8 +32,7 @@ export function HelpCenter({ open, onClose }: { open: boolean; onClose: () => vo
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'glossary'}
+            aria-pressed={tab === 'glossary'}
             className={`help-center__tab${tab === 'glossary' ? ' help-center__tab--active' : ''}`}
             onClick={() => setTab('glossary')}
           >
