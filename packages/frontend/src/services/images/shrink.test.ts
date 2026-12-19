@@ -20,11 +20,12 @@ interface RungCall {
 }
 
 /**
- * Installs canvas + createImageBitmap stubs. `blobs` are answered one per
- * ladder rung in order (the last one repeats if the ladder runs longer).
+ * Installs canvas + createImageBitmap stubs. `blobs` are answered either one
+ * per encode call in order (the last one repeats if the ladder runs longer)
+ * or by a resolver keyed on the requested (type, width).
  */
 function stubCanvasApi(
-  blobs: Array<Blob | null>,
+  blobs: Array<Blob | null> | ((type: string | undefined, width: number) => Blob | null),
   bitmapSize = { width: 4000, height: 3000 },
 ) {
   const calls: RungCall[] = [];
@@ -46,7 +47,11 @@ function stubCanvasApi(
         height: canvas.height,
         fillStyle: context.fillStyle,
       });
-      callback(blobs[Math.min(calls.length - 1, blobs.length - 1)] ?? null);
+      const blob =
+        typeof blobs === 'function'
+          ? blobs(type, canvas.width)
+          : (blobs[Math.min(calls.length - 1, blobs.length - 1)] ?? null);
+      callback(blob);
     },
   };
   const realCreateElement = document.createElement.bind(document);
@@ -142,6 +147,101 @@ describe('shrinkOversizeImage (audit follow-up, D9)', () => {
     expect(shrunk.type).toBe('image/png');
     expect(shrunk.name).toBe('shot.png');
     expect(shrunk.size).toBeLessThanOrEqual(MAX_IMAGE_BYTES);
+  });
+
+  it('retries a PNG fallback at the same rung as JPEG and keeps 2000 px', async () => {
+    const pngTooBig = new Blob([new Uint8Array(2 * MB)], { type: 'image/png' });
+    const jpegFits = new Blob([new Uint8Array(400 * 1024)], { type: 'image/jpeg' });
+    const { calls } = stubCanvasApi((type) => (type === 'image/jpeg' ? jpegFits : pngTooBig));
+    const file = new File([new Uint8Array(3 * MB)], 'shot.png', { type: 'image/png' });
+
+    const shrunk = await shrinkOversizeImage(file);
+
+    expect(shrunk.type).toBe('image/jpeg');
+    expect(shrunk.name).toBe('shot.jpg');
+    expect(shrunk.size).toBeLessThanOrEqual(MAX_IMAGE_BYTES);
+    // WebP at 2000 fell back to an oversize PNG, then JPEG retried the SAME rung.
+    expect(calls.map((call) => [call.type, call.width, call.height])).toEqual([
+      ['image/webp', 2000, 1500],
+      ['image/jpeg', 2000, 1500],
+    ]);
+    expect(calls[1]!.quality).toBe(0.8);
+    expect(calls[1]!.fillStyle).toBe('#ffffff');
+    // The ladder never descended below 2000 px.
+    expect(calls.some((call) => call.width < 2000)).toBe(false);
+  });
+
+  it('retries a null WebP encode at the same rung as JPEG', async () => {
+    const jpegFits = new Blob([new Uint8Array(400 * 1024)], { type: 'image/jpeg' });
+    const { calls } = stubCanvasApi((type) => (type === 'image/jpeg' ? jpegFits : null));
+    const file = new File([new Uint8Array(3 * MB)], 'shot.png', { type: 'image/png' });
+
+    const shrunk = await shrinkOversizeImage(file);
+
+    expect(shrunk.type).toBe('image/jpeg');
+    expect(shrunk.name).toBe('shot.jpg');
+    expect(calls.map((call) => [call.type, call.width])).toEqual([
+      ['image/webp', 2000],
+      ['image/jpeg', 2000],
+    ]);
+  });
+
+  it('retries at each rung and lands at 640 px when 2000 and 1000 PNG fallbacks do not fit', async () => {
+    const pngTooBig = new Blob([new Uint8Array(2 * MB)], { type: 'image/png' });
+    const jpegFits = new Blob([new Uint8Array(400 * 1024)], { type: 'image/jpeg' });
+    const { calls } = stubCanvasApi((type, width) =>
+      type === 'image/jpeg' && width === 640 ? jpegFits : pngTooBig,
+    );
+    const file = new File([new Uint8Array(3 * MB)], 'shot.png', { type: 'image/png' });
+
+    const shrunk = await shrinkOversizeImage(file);
+
+    expect(shrunk.type).toBe('image/jpeg');
+    expect(shrunk.name).toBe('shot.jpg');
+    expect(calls.map((call) => [call.type, call.width, call.height])).toEqual([
+      ['image/webp', 2000, 1500],
+      ['image/jpeg', 2000, 1500],
+      ['image/webp', 1000, 750],
+      ['image/jpeg', 1000, 750],
+      ['image/webp', 640, 480],
+      ['image/jpeg', 640, 480],
+    ]);
+  });
+
+  it('retries at the 640 px floor and fails with file_too_large when neither format fits', async () => {
+    const pngTooBig = new Blob([new Uint8Array(2 * MB)], { type: 'image/png' });
+    const jpegTooBig = new Blob([new Uint8Array(2 * MB)], { type: 'image/jpeg' });
+    const { calls } = stubCanvasApi((type) =>
+      type === 'image/jpeg' ? jpegTooBig : pngTooBig,
+    );
+    const file = new File([new Uint8Array(3 * MB)], 'shot.png', { type: 'image/png' });
+
+    await expect(shrinkOversizeImage(file)).rejects.toThrow('file_too_large');
+
+    expect(calls.map((call) => [call.type, call.width, call.height])).toEqual([
+      ['image/webp', 2000, 1500],
+      ['image/jpeg', 2000, 1500],
+      ['image/webp', 1000, 750],
+      ['image/jpeg', 1000, 750],
+      ['image/webp', 640, 480],
+      ['image/jpeg', 640, 480],
+    ]);
+  });
+
+  it('never retries a JPEG input, even when the encode returns another type too big', async () => {
+    const pngTooBig = new Blob([new Uint8Array(2 * MB)], { type: 'image/png' });
+    const jpegFits = new Blob([new Uint8Array(400 * 1024)], { type: 'image/jpeg' });
+    const { calls } = stubCanvasApi((_type, width) => (width === 2000 ? pngTooBig : jpegFits));
+    const file = new File([new Uint8Array(3 * MB)], 'photo.jpg', { type: 'image/jpeg' });
+
+    const shrunk = await shrinkOversizeImage(file);
+
+    expect(shrunk.name).toBe('photo.jpg');
+    expect(shrunk.type).toBe('image/jpeg');
+    expect(calls.map((call) => [call.type, call.width])).toEqual([
+      ['image/jpeg', 2000],
+      ['image/jpeg', 1000],
+    ]);
   });
 
   it('fails with image_unreadable when the browser cannot decode the file', async () => {

@@ -8,9 +8,16 @@
  * included, is dropped — a privacy plus) and re-encoded down a ladder of
  * long edges until the result fits the cap.
  *
+ * Browsers without a WebP canvas encoder (Safari) silently return PNG, which
+ * is lossless and often does not fit the cap even at 2000 px. When a WebP
+ * request is not honoured and the result does not fit, that same rung is
+ * retried as JPEG (white fill) so the photo keeps its resolution instead of
+ * walking down to the 640 px floor.
+ *
  * Named limits: an animated WebP/AVIF over the cap is flattened to a still
- * (animation detection is not affordable here); the repository keeps the
- * web-sized image, not the original.
+ * (animation detection is not affordable here); a transparent PNG that only
+ * fits as JPEG loses its transparency (white background); the repository
+ * keeps the web-sized image, not the original.
  */
 
 import { MAX_IMAGE_BYTES } from '@cms/shared';
@@ -57,7 +64,9 @@ export async function shrinkOversizeImage(file: File): Promise<File> {
     // JPEG keeps its format (the input is already in it); anything else
     // asks for WebP — no browser encodes AVIF from a canvas, and Safari's
     // missing WebP encoder falls back to PNG by spec, so the requested type
-    // is never trusted: the extension comes from the returned blob.
+    // is never trusted: the extension comes from the returned blob. A JPEG
+    // input never retries; a WebP request that fell back to PNG (or null)
+    // retries ONCE at the same rung as JPEG before descending the ladder.
     const requestedType = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
     const basename = file.name.replace(/\.[^.]+$/, '');
     for (const longEdge of LADDER_PX) {
@@ -65,6 +74,12 @@ export async function shrinkOversizeImage(file: File): Promise<File> {
       const blob = await renderToBlob(source, requestedType, scale);
       if (blob && blob.size <= MAX_IMAGE_BYTES) {
         return toUploadedFile(blob, basename);
+      }
+      if (requestedType === 'image/webp' && (!blob || blob.type !== 'image/webp')) {
+        const jpegBlob = await renderToBlob(source, 'image/jpeg', scale);
+        if (jpegBlob && jpegBlob.size <= MAX_IMAGE_BYTES) {
+          return toUploadedFile(jpegBlob, basename);
+        }
       }
     }
     throw new Error('file_too_large');
