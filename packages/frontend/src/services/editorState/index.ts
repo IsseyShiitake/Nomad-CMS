@@ -321,6 +321,7 @@ export class InMemoryEditorController implements EditorController {
     if (!this.document) {
       return { document: this.document, error: 'No page loaded.' };
     }
+    if (this.isSaving) return { document: this.document, error: null };
 
     const previous = this.document;
     // The pre-edit target: its containsMarkup state decides whether this
@@ -453,10 +454,10 @@ export class InMemoryEditorController implements EditorController {
    *   2. Apply the new srcs to the document, serialize, and commit
    *      the HTML with the message "CMS: Updated {path}".
    *
-   * On success the file SHA is refreshed and pending uploads are
-   * cleared. On failure (upload or merge conflict) the error is
-   * surfaced and the document is left untouched so the user can
-   * retry.
+   * On success the file SHA is refreshed and a queue entry leaves only when
+   * the attempt actually uploaded that same file. On failure (upload or
+   * merge conflict) the error is surfaced and the document is left untouched
+   * so the user can retry.
    */
   /**
    * Save blockers: inserted content still in its template state. A committed
@@ -552,8 +553,9 @@ export class InMemoryEditorController implements EditorController {
     // duplicate image blobs in the repository. Entries are keyed by uid;
     // an entry whose element is no longer in the document (a stale entry
     // that slipped past pruning) is skipped, never thrown on.
+    const queued = [...this.pendingImageUploads];
     const srcUpdates = new Map<string, string>();
-    for (const [uid, file] of this.pendingImageUploads) {
+    for (const [uid, file] of queued) {
       if (!this.document?.elements.some((element) => element.uid === uid)) continue;
       const existing = this.committedImagePaths.get(uid);
       let path: string;
@@ -638,10 +640,12 @@ export class InMemoryEditorController implements EditorController {
     // user can continue undoing edits after a successful save.
     this.document = document;
     this.fileSha = result.sha;
-    this.isDirty = false;
     this.pendingApprovalUrl = result.pendingApproval ? (result.prUrl ?? null) : null;
-    this.pendingImageUploads.clear();
+    for (const [uid, file] of queued) {
+      if (this.pendingImageUploads.get(uid) === file) this.pendingImageUploads.delete(uid);
+    }
     this.committedImagePaths.clear();
+    this.isDirty = this.pendingImageUploads.size > 0;
     // NOTE: uploadedImagePaths is NOT cleared here (item 8) — it is
     // session-level for the current document, cleared on loadPage. Each
     // request declares the still-referenced subset (follow-up A, corrected

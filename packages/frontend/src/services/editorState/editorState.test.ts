@@ -661,6 +661,16 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     return new File([new Uint8Array([1])], name, { type: 'image/jpeg' });
   }
 
+  /** Parks the next savePage call; call resolve() to let the save finish. */
+  function parkSave() {
+    let resolve!: (value: never) => void;
+    const parked = new Promise<never>((done) => { resolve = done; });
+    vi.mocked(savePage).mockImplementationOnce(() => parked);
+    return { resolve: (value: never) => resolve(value) };
+  }
+  const h1Of = (c: InMemoryEditorController) => c.document!.elements.find((e) => e.tagName === 'h1')!;
+  const imgOf = (c: InMemoryEditorController) => c.document!.elements.find((e) => e.tagName === 'img')!;
+
   /** The element(s) of `doc` whose uid was not in `previous`. */
   function newElements(previous: EditableDocument, doc: EditableDocument): EditableElement[] {
     const before = new Set(previous.elements.map((e) => e.uid));
@@ -820,6 +830,75 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     await controller.save();
     expect(controller.saveError).toBeNull();
     expect(savePage).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a text edit made while a save is in flight', async () => {           // test A
+    const controller = await loadedController(PAGE_FIXTURE);
+    controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'First' });
+    const parked = parkSave();
+    const saving = controller.save();
+    const typed = controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'First and more' });
+    expect(typed.error).toBeNull();
+    expect(h1Of(controller).textContent).toBe('First');        // the keystroke never entered the document
+    parked.resolve({ success: true, sha: 'sha-2', error: null } as never);
+    await saving;
+    expect(h1Of(controller).textContent).toBe('First');
+    expect(controller.isDirty).toBe(false);
+  });
+
+  it('keeps a photo queued during the save and uploads it on the next save', async () => {   // test B
+    const controller = await loadedController(PAGE_FIXTURE);
+    controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'First' });
+    const parked = parkSave();
+    const saving = controller.save();
+    controller.registerImageUpload(imgOf(controller).id, file('pic.jpg'));   // picked while GitHub commits
+    parked.resolve({ success: true, sha: 'sha-2', error: null } as never);
+    await saving;
+    expect(controller.isDirty).toBe(true);                     // Save stays enabled
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls.at(-1)![3]).toContain('images/pic.jpg');
+  });
+
+  it('keeps a photo re-picked for the same image during the save', async () => {   // test C
+    let releaseUpload!: () => void;
+    const gate = new Promise<void>((done) => { releaseUpload = done; });
+    const uploads: string[] = [];
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: {
+        // Same asset shape as imageManagerByFile; the first upload waits at the gate.
+        uploadImage: async (_owner, _repo, upload: File) => {
+          uploads.push(upload.name);
+          if (uploads.length === 1) await gate;
+          return { path: `images/${upload.name}`, name: upload.name, size: 10, mimeType: 'image/jpeg', sha: `sha-${upload.name}`, updatedAt: null };
+        },
+        listImages: async () => [],
+      },
+    });
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', content: PAGE_FIXTURE, sha: 'sha-1', updatedAt: null });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.loadPage('index.html', 'generic');
+    controller.registerImageUpload(imgOf(controller).id, file('first.jpg'));
+    const saving = controller.save();                          // parks inside the upload of first.jpg
+    controller.registerImageUpload(imgOf(controller).id, file('second.jpg'));
+    releaseUpload();
+    await saving;
+    expect(uploads).toEqual(['first.jpg']);
+    expect(controller.isDirty).toBe(true);
+    await controller.save();
+    expect(uploads).toEqual(['first.jpg', 'second.jpg']);
+    expect(vi.mocked(savePage).mock.calls.at(-1)![3]).toContain('images/second.jpg');
+  });
+
+  it('clears a stale queue entry after a successful save', async () => {            // test D (characterization)
+    const controller = await loadedController(PAGE_FIXTURE);
+    controller.registerImageUpload(imgOf(controller).id, file('cat.jpg'));
+    controller.updateDocument(new DomHtmlParser().parse('<!doctype html><html><body><h1>Only</h1></body></html>', 'generic'));
+    await controller.save();
+    expect(controller.saveError).toBeNull();
+    expect(controller.isDirty).toBe(false);
   });
 });
 

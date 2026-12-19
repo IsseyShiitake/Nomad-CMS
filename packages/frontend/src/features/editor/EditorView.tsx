@@ -662,23 +662,25 @@ export function EditorView({
           {elements.length === 0 ? (
             <p className="page-status">{m.editor.noElements}</p>
           ) : (
-            <ul className="editor__list">
-              {elements.map((element) => (
-                <ElementEditor
-                  // Keyed by uid (audit 2026-12-17): selector ids renumber on
-                  // the next insert, which remounted rows and reset their
-                  // local state (a picked file's label) — or handed the old
-                  // row's identity to the newly inserted element.
-                  key={element.uid}
-                  element={element}
-                  callbacks={callbacks}
-                  images={images}
-                  pagePath={path}
-                  isActive={element.uid === activeElementUid}
-                  onActivate={(id) => activateElement(id, true)}
-                />
-              ))}
-            </ul>
+            <fieldset className="editor__list-set" disabled={isSaving}>
+              <ul className="editor__list">
+                {elements.map((element) => (
+                  <ElementEditor
+                    // Keyed by uid (audit 2026-12-17): selector ids renumber on
+                    // the next insert, which remounted rows and reset their
+                    // local state (a picked file's label) — or handed the old
+                    // row's identity to the newly inserted element.
+                    key={element.uid}
+                    element={element}
+                    callbacks={callbacks}
+                    images={images}
+                    pagePath={path}
+                    isActive={element.uid === activeElementUid}
+                    onActivate={(id) => activateElement(id, true)}
+                  />
+                ))}
+              </ul>
+            </fieldset>
           )}
         </div>
 
