@@ -424,4 +424,32 @@ describe('PagesPage session and loading states (review 2026-12-19)', () => {
     });
     expect(screen.getByText('client area')).not.toBeNull();
   });
+
+  it('does not flash "This repository appears to be empty" while a folder is loading (finding 16)', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(listPages).mockResolvedValue(PAGES);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(listContents)
+      .mockResolvedValueOnce(CONTENTS)
+      .mockImplementationOnce(() =>
+        gate.then(() => [
+          { path: 'assets/logo.png', name: 'logo.png', type: 'file' as const, size: 10, sha: 'x' },
+        ]),
+      );
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: /assets/ }));
+
+    // The folder's listing is still on its way: no verdict about the repository yet.
+    expect(screen.queryByText('This repository appears to be empty.')).toBeNull();
+    release();
+    await waitFor(() => {
+      expect(screen.getByText('logo.png')).not.toBeNull();
+    });
+    expect(screen.queryByText('This repository appears to be empty.')).toBeNull();
+  });
 });
