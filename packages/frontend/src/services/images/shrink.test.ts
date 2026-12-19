@@ -460,6 +460,23 @@ describe('shrinkOversizeImage (audit follow-up, D9)', () => {
     expect(calls[0]).toMatchObject({ width: 2000, height: 1500 });
   });
 
+  it('decodes unbounded when the probe header read rejects', async () => {
+    const jpegFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' });
+    const { decode } = stubCanvasApi([jpegFits]);
+    const file = jpegHeaderFile('photo.jpg', 4000, 3000);
+    vi.spyOn(file, 'slice').mockReturnValue({
+      arrayBuffer: () => Promise.reject(new Error('header read failed')),
+    } as unknown as Blob);
+
+    const shrunk = await shrinkOversizeImage(file);
+
+    expect(shrunk.size).toBeLessThanOrEqual(MAX_IMAGE_BYTES);
+    expect(decode).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+    const options = decode.mock.calls[0]?.[1];
+    expect(options).not.toHaveProperty('resizeWidth');
+    expect(options).not.toHaveProperty('resizeHeight');
+  });
+
   it('passes a file at or under the cap through untouched', async () => {
     // No stubs: a pass-through must never touch the canvas or the decoder.
     const atCap = new File([new Uint8Array(MB)], 'photo.jpg', { type: 'image/jpeg' });
