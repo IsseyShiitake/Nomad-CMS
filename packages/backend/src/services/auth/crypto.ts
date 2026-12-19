@@ -7,25 +7,21 @@
  */
 
 import type { Env } from '../../env';
-import { bytesToBase64 } from '../../core/encoding';
+import { base64ToBytes, bytesToBase64 } from '../../core/encoding';
 
-// One encoder everywhere (core/encoding: the native
+// One encoder and decoder everywhere (core/encoding: the native
 // `Uint8Array.prototype.toBase64` when the runtime provides it, the
-// chunked-btoa loop otherwise) so large payloads never spend the Free
-// plan's CPU budget in a JS loop. Re-exported here because password.ts
-// and the stores import it from this module.
-export { bytesToBase64 };
+// chunked-btoa loop otherwise, and the plain-loop decoder) so large
+// payloads never spend the Free plan's CPU budget in a JS loop.
+// Re-exported here because password.ts and the stores import them from
+// this module.
+export { base64ToBytes, bytesToBase64 };
 
 /** AES-GCM IV length in bytes. */
 const IV_BYTES = 12;
 
 /** Required key length in bytes (AES-256). */
 const KEY_BYTES = 32;
-
-/** Decodes a base64 string into a byte array. */
-export function base64ToBytes(value: string): Uint8Array {
-  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
-}
 
 /**
  * Parses the SESSION_ENCRYPTION_KEY secret into raw key bytes.
