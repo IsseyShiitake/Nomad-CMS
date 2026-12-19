@@ -407,12 +407,19 @@ export class InMemoryEditorController implements EditorController {
     this.isDirty = true;
     this.saveError = null;
 
-    // Undo restores the queued-photo state together with the document (D5):
-    // the snapshot's queue copies are the state of the moment BEFORE the
-    // undone edit — a photo queued for an element that edit inserted (or
-    // removed) comes back with the document.
-    this.pendingImageUploads = new Map(previous.pending);
-    this.committedImagePaths = new Map(previous.committed);
+    // Undo restores the document together with its queued-photo state (D5):
+    // start from the snapshot's copies, then overlay the pre-undo entries
+    // whose element is still in the restored document. A later pick for a
+    // surviving element wins, a photo for an element the undone edit inserted
+    // is dropped (the element is gone), and a photo cancelled by an undone
+    // manual replace-image comes back.
+    const live = new Set(this.document.elements.map((element) => element.uid));
+    const pending = new Map(previous.pending);
+    for (const [uid, file] of this.pendingImageUploads) if (live.has(uid)) pending.set(uid, file);
+    const committed = new Map(previous.committed);
+    for (const [uid, path] of this.committedImagePaths) if (live.has(uid)) committed.set(uid, path);
+    this.pendingImageUploads = pending;
+    this.committedImagePaths = committed;
     this.canUndo = this.undoStack.length > 0;
   }
 

@@ -900,6 +900,50 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     expect(controller.saveError).toBeNull();
     expect(controller.isDirty).toBe(false);
   });
+
+  it('T5: edit, pick for another image, undo — the save uploads the file once', async () => {   // test A
+    const controller = await loadedController(PAGE_FIXTURE);
+    controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'Changed' });
+    controller.registerImageUpload(imgOf(controller).id, file('pic.jpg'));
+    controller.undo();
+    expect(h1Of(controller).textContent).toBe('Hello');
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[0]![3]).toContain('images/pic.jpg');
+  });
+
+  it('T5-repick: the later pick for the same image wins over the snapshot', async () => {      // test B
+    const controller = await loadedController(PAGE_FIXTURE);
+    controller.registerImageUpload(imgOf(controller).id, file('first.jpg'));
+    controller.applyEdit({ elementId: h1Of(controller).id, type: 'edit-text', value: 'Changed' });
+    controller.registerImageUpload(imgOf(controller).id, file('second.jpg'));
+    controller.undo();
+    await controller.save();
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).toContain('images/second.jpg');
+    expect(committed).not.toContain('images/first.jpg');
+  });
+
+  it('T5-cancel: undoing a manual replace-image brings the cancelled photo back', async () => {   // test C (characterization)
+    const controller = await loadedController(PAGE_FIXTURE);
+    controller.registerImageUpload(imgOf(controller).id, file('cat.jpg'));
+    controller.applyEdit({ elementId: imgOf(controller).id, type: 'replace-image', value: '/chosen.png' });
+    controller.undo();
+    await controller.save();
+    expect(vi.mocked(savePage).mock.calls[0]![3]).toContain('images/cat.jpg');
+  });
+
+  it('T5-delete: undo a delete, keep a photo picked meanwhile — both photos are saved', async () => {   // test D
+    const controller = await loadedController(GALLERY_FIXTURE);
+    const bySrc = (src: string) => controller.document!.elements.find((e) => e.src === src)!;
+    controller.registerImageUpload(bySrc('/a.png').id, file('cat.jpg'));
+    controller.applyEdit({ elementId: bySrc('/a.png').id, type: 'delete', value: null });
+    controller.registerImageUpload(bySrc('/b.png').id, file('dog.jpg'));
+    controller.undo();
+    await controller.save();
+    const committed = vi.mocked(savePage).mock.calls[0]![3];
+    expect(committed).toContain('images/cat.jpg');
+    expect(committed).toContain('images/dog.jpg');
+  });
 });
 
 describe('InMemoryEditorController text edits do not inject line breaks (audit 2026-12-14, T5)', () => {
