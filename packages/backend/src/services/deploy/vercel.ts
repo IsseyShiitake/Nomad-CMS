@@ -22,6 +22,7 @@ import type {
   DeploySummary,
   DirectFileEntry,
 } from '@cms/shared';
+import { base64ToBytes } from '../../core/encoding';
 import { PlatformError, PlatformRateLimitError, platformRequest, PLATFORM_TIMEOUT_MS } from './http';
 
 /** Vercel project object (subset the CMS uses). */
@@ -288,8 +289,7 @@ export class VercelClient {
       }
       if (body?.data) {
         const clean = body.data.replace(/\s/g, '');
-        const binary = atob(clean);
-        return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+        return base64ToBytes(clean);
       }
     }
     return raw;

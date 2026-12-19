@@ -269,6 +269,12 @@ describe('VercelClient', () => {
     await expect(promise).rejects.toMatchObject({ status: 502 });
   });
 
+  it('decodes a JSON file body to its bytes', async () => {   // test D (characterization)
+    fetchSpy.mockResolvedValue(json({ data: btoa('hello world') }));
+    const bytes = await client.readDeploymentFile('dpl_1', 'file_1');
+    expect(new TextDecoder().decode(bytes)).toBe('hello world');
+  });
+
   it('extracts the error message from a Vercel error body', async () => {
     fetchSpy.mockResolvedValue(
       json({ error: { code: 'forbidden', message: 'token lacks scope' }, status: 403 }, 403),

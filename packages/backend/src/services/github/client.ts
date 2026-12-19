@@ -16,7 +16,7 @@ import type {
   RepositoryFile,
   UserProfile,
 } from '@cms/shared';
-import { bytesToBase64 } from '../../core/encoding';
+import { base64ToBytes, bytesToBase64 } from '../../core/encoding';
 
 /**
  * Thrown when a repository path is unsafe (traversal, empty segments,
@@ -671,9 +671,7 @@ export class GitHubClient {
   /** Decodes GitHub's base64 file content into a UTF-8 string. */
   private decodeBase64(value: string): string {
     const clean = value.replace(/\s/g, '');
-    const binary = atob(clean);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    return new TextDecoder().decode(bytes);
+    return new TextDecoder().decode(base64ToBytes(clean));
   }
 
   /** Encodes a UTF-8 string to base64 for the contents API. */
