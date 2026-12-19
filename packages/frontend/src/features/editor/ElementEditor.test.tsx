@@ -9,7 +9,7 @@
  */
 import { useEffect } from 'react';
 import type { ReactNode } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EditableElement } from '@/services/htmlParser';
 import { I18nProvider, useI18n } from '@/i18n';
@@ -92,8 +92,34 @@ const MARKUP_ELEMENT: EditableElement = {
   selector: 'p:nth-of-type(2)',
 };
 
+/** Builds an oversize JPEG whose header lets Task 2's probe bound the decode. */
+function oversizeJpegWithHeader(name: string, width: number, height: number): File {
+  const header = new Uint8Array([
+    0xff,
+    0xd8,
+    0xff,
+    0xc0,
+    0,
+    11,
+    8,
+    (height >> 8) & 0xff,
+    height & 0xff,
+    (width >> 8) & 0xff,
+    width & 0xff,
+    1,
+    1,
+    0x11,
+    0,
+    0xff,
+    0xda,
+  ]);
+  return new File([header, new Uint8Array(1024 * 1024 + 1)], name, { type: 'image/jpeg' });
+}
+
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('ElementEditor text elements', () => {
@@ -291,7 +317,11 @@ describe('ElementEditor inline-markup warning', () => {
 });
 
 describe('ElementEditor file size gate (audit 2026-12-14, D7 + D9 shrink-at-save)', () => {
-  it('queues an oversize JPEG pick — the browser shrinks it at save time (D9)', () => {
+  it('queues an oversize JPEG pick — the browser shrinks it at save time (D9)', async () => {
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 4000, height: 3000, close: vi.fn() }) as unknown as ImageBitmap),
+    );
     const callbacks = makeCallbacks();
     render(
       <I18nProvider>
@@ -313,8 +343,249 @@ describe('ElementEditor file size gate (audit 2026-12-14, D7 + D9 shrink-at-save
     });
     fireEvent.change(picker, { target: { files: [oversize] } });
 
+    await waitFor(() => expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', oversize));
     expect(screen.queryByText('Image must be 1 MiB or smaller.')).toBeNull();
-    expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', oversize);
+    expect(screen.getByText('photo.jpg')).not.toBeNull();
+  });
+
+  it('refuses an undecodable oversize JPEG at pick time with the unreadable copy', async () => {
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => {
+        throw new Error('decode failed');
+      }),
+    );
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const broken = new File([new Uint8Array(1024 * 1024 + 1)], 'broken.jpg', {
+      type: 'image/jpeg',
+    });
+    fireEvent.change(picker, { target: { files: [broken] } });
+
+    await screen.findByText(
+      'This photo could not be read as an image. Try a JPG or PNG export.',
+    );
+    expect(callbacks.onImageFile).not.toHaveBeenCalled();
+    expect(screen.queryByText('broken.jpg')).toBeNull();
+  });
+
+  it('probes an oversize photo with Task 2 bounded decode and closes the bitmap', async () => {
+    const close = vi.fn();
+    const decoder = vi.fn(
+      async (_file: Blob, options?: ImageBitmapOptions) =>
+        ({
+          width: options?.resizeWidth ?? 4000,
+          height: options?.resizeHeight ?? 3000,
+          close,
+        }) as unknown as ImageBitmap,
+    );
+    vi.stubGlobal('createImageBitmap', decoder);
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const oversize = oversizeJpegWithHeader('photo.jpg', 4000, 3000);
+    fireEvent.change(picker, { target: { files: [oversize] } });
+
+    await waitFor(() => expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', oversize));
+    expect(decoder).toHaveBeenCalledWith(oversize, {
+      imageOrientation: 'from-image',
+      resizeWidth: 2000,
+      resizeHeight: 1500,
+      resizeQuality: 'high',
+    });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('queues only the second file when a slow first probe resolves later', async () => {
+    const pending = new Map<
+      File,
+      { resolve: (bitmap: ImageBitmap) => void; reject: (error: Error) => void }
+    >();
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(
+        (file: Blob) =>
+          new Promise<ImageBitmap>((resolve, reject) => {
+            pending.set(file as File, { resolve, reject });
+          }),
+      ),
+    );
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const first = new File([new Uint8Array(1024 * 1024 + 1)], 'first.jpg', {
+      type: 'image/jpeg',
+    });
+    const second = new File([new Uint8Array(1024 * 1024 + 1)], 'second.jpg', {
+      type: 'image/jpeg',
+    });
+
+    fireEvent.change(picker, { target: { files: [first] } });
+    await waitFor(() => expect(pending.has(first)).toBe(true));
+    fireEvent.change(picker, { target: { files: [second] } });
+    await waitFor(() => expect(pending.has(second)).toBe(true));
+    expect(screen.queryByText('first.jpg')).toBeNull();
+
+    pending.get(second)!.resolve({ width: 4000, height: 3000, close: vi.fn() } as unknown as ImageBitmap);
+    await waitFor(() => expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', second));
+    pending.get(first)!.resolve({ width: 4000, height: 3000, close: vi.fn() } as unknown as ImageBitmap);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(callbacks.onImageFile).toHaveBeenCalledOnce();
+    expect(screen.getByText('second.jpg')).not.toBeNull();
+    expect(screen.queryByText('first.jpg')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not show a stale probe failure after a newer under-cap pick', async () => {
+    let failFirst: ((error: Error) => void) | undefined;
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn((file: Blob) => {
+        if ((file as File).name !== 'first.jpg') {
+          return Promise.resolve({ width: 4000, height: 3000, close: vi.fn() } as unknown as ImageBitmap);
+        }
+        if (failFirst) return Promise.reject(new Error('decode failed'));
+        return new Promise<ImageBitmap>((_resolve, reject) => {
+          failFirst = reject;
+        });
+      }),
+    );
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const first = new File([new Uint8Array(1024 * 1024 + 1)], 'first.jpg', {
+      type: 'image/jpeg',
+    });
+    const small = new File(['bytes'], 'small.png', { type: 'image/png' });
+
+    fireEvent.change(picker, { target: { files: [first] } });
+    await waitFor(() => expect(failFirst).toBeDefined());
+    fireEvent.change(picker, { target: { files: [small] } });
+    expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', small);
+    failFirst!(new Error('decode failed'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(callbacks.onImageFile).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('small.png')).not.toBeNull();
+  });
+
+  it('ignores a probe result that resolves after the row unmounts', async () => {
+    let resolveProbe: ((bitmap: ImageBitmap) => void) | undefined;
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(
+        () =>
+          new Promise<ImageBitmap>((resolve) => {
+            resolveProbe = resolve;
+          }),
+      ),
+    );
+    const callbacks = makeCallbacks();
+    const { unmount } = render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const oversize = new File([new Uint8Array(1024 * 1024 + 1)], 'photo.jpg', {
+      type: 'image/jpeg',
+    });
+
+    fireEvent.change(picker, { target: { files: [oversize] } });
+    await waitFor(() => expect(resolveProbe).toBeDefined());
+    unmount();
+    resolveProbe!({ width: 4000, height: 3000, close: vi.fn() } as unknown as ImageBitmap);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(callbacks.onImageFile).not.toHaveBeenCalled();
+  });
+
+  it('queues an under-cap file without touching createImageBitmap', () => {
+    const decoder = vi.fn(async () => ({ width: 100, height: 100, close: vi.fn() }) as unknown as ImageBitmap);
+    vi.stubGlobal('createImageBitmap', decoder);
+    const callbacks = makeCallbacks();
+    render(
+      <I18nProvider>
+        <ul>
+          <ElementEditor
+            element={IMAGE_ELEMENT}
+            callbacks={callbacks}
+            images={[]}
+            isActive={false}
+            onActivate={() => {}}
+          />
+        </ul>
+      </I18nProvider>,
+    );
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const under = new File(['bytes'], 'small.png', { type: 'image/png' });
+
+    fireEvent.change(picker, { target: { files: [under] } });
+
+    expect(callbacks.onImageFile).toHaveBeenCalledWith('el--img', under);
+    expect(screen.getByText('small.png')).not.toBeNull();
+    expect(decoder).not.toHaveBeenCalled();
   });
 
   it('still refuses an oversize GIF pick with imageTooLarge (a re-encode would drop the animation)', () => {

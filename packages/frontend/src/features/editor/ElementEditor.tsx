@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import { MAX_IMAGE_BYTES, sanitizeImageFileName, toPageRelativePath } from '@cms/shared';
 import type { ImageAsset } from '@cms/shared';
 import type { EditableElement, InsertableTag } from '@/services/htmlParser';
+import { decodeImage } from '@/services/images/shrink';
 import { ConfirmDialog } from '@/ui/components/ConfirmDialog';
 import { fmt, useI18n } from '@/i18n';
 import type { Messages } from '@/i18n';
@@ -72,8 +73,16 @@ export function ElementEditor({
   const [insertTag, setInsertTag] = useState<InsertableTag>('p');
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Per-pick token: a newer pick or unmount invalidates an in-flight probe.
+  const pickTokenRef = useRef(0);
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      pickTokenRef.current += 1;
+    };
+  }, []);
 
   // Captured on mount: whether this element arrived with inline markup. The
   // parser recomputes containsMarkup on every parse (false after the first
@@ -110,29 +119,59 @@ export function ElementEditor({
 
   /** Handles a selected local image file.
    *
-   * The extension allowlist is checked here (the SVG ban depends on it).
-   * Oversize photos are NOT refused: the browser shrinks them at save time
-   * (D9). The exception is a GIF over the cap — a re-encode would silently
-   * drop the animation — so those keep the pick-time refusal. */
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+   * The extension allowlist and the GIF-over-cap refusal are checked
+   * synchronously before any await (the SVG ban depends on the allowlist;
+   * a GIF re-encode would silently drop the animation). At/under-cap files
+   * are queued synchronously without a probe. An oversize non-GIF file is
+   * probed with Task 2's bounded decode (orientation-1/absent photos bounded
+   * to 2000 px; rotated/unprobeable photos on the existing fallback) and
+   * refused here with imageUnreadable if the browser cannot decode it; the
+   * bitmap is closed and the original File is queued for the save-time
+   * shrink. A newer pick or unmount invalidates the pending probe. */
+  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = event.target.files?.[0];
-    if (file) {
-      const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
-      if (file.size > MAX_IMAGE_BYTES && isGif) {
-        setFileName(null);
-        setFileError(m.editor.imageTooLarge);
-      } else if (!sanitizeImageFileName(file.name)) {
-        setFileName(null);
-        setFileError(m.editor.imageTypeRejected);
-      } else {
-        // Capture the name BEFORE resetting so the UI can show what was queued.
-        setFileName(file.name);
-        setFileError(null);
-        callbacks.onImageFile(element.id, file);
-      }
-    }
-    // Reset so selecting the same file again re-triggers the change.
+    // Reset synchronously so selecting the same file again re-triggers change.
     event.target.value = '';
+    if (!file) return;
+    const pickToken = pickTokenRef.current + 1;
+    pickTokenRef.current = pickToken;
+    const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
+    if (file.size > MAX_IMAGE_BYTES && isGif) {
+      setFileName(null);
+      setFileError(m.editor.imageTooLarge);
+      return;
+    }
+    if (!sanitizeImageFileName(file.name)) {
+      setFileName(null);
+      setFileError(m.editor.imageTypeRejected);
+      return;
+    }
+    if (file.size <= MAX_IMAGE_BYTES) {
+      setFileName(file.name);
+      setFileError(null);
+      callbacks.onImageFile(element.id, file);
+      return;
+    }
+    // Show nothing as queued until the decode probe resolves.
+    setFileName(null);
+    setFileError(null);
+    let readable = false;
+    try {
+      const bitmap = await decodeImage(file);
+      bitmap.close();
+      readable = true;
+    } catch {
+      readable = false;
+    }
+    if (pickTokenRef.current !== pickToken) return;
+    if (!readable) {
+      setFileName(null);
+      setFileError(m.editor.imageUnreadable);
+      return;
+    }
+    setFileName(file.name);
+    setFileError(null);
+    callbacks.onImageFile(element.id, file);
   };
 
   return (
