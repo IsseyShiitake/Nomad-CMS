@@ -415,7 +415,14 @@ export class InMemoryEditorController implements EditorController {
     const live = new Set(this.document.elements.map((element) => element.uid));
     const pending = new Map(previous.pending);
     for (const [uid, file] of this.pendingImageUploads) if (live.has(uid)) pending.set(uid, file);
-    const committed = new Map(previous.committed);
+    // A cached upload path belongs to the photo that was queued when the
+    // snapshot was taken, so it comes back only with that photo. With a
+    // later pick for the same image it would make the next save commit the
+    // earlier photo instead of the pick.
+    const committed = new Map<string, string>();
+    for (const [uid, path] of previous.committed) {
+      if (live.has(uid) && pending.get(uid) === previous.pending.get(uid)) committed.set(uid, path);
+    }
     for (const [uid, path] of this.committedImagePaths) if (live.has(uid)) committed.set(uid, path);
     this.pendingImageUploads = pending;
     this.committedImagePaths = committed;
