@@ -19,6 +19,27 @@ import { GitHubClient, GitHubError, mapGitHubError, isValidOwnerRepo } from '../
 import { triggerProductionDeploy } from '../services/deploy';
 import type { RouteContext } from './index';
 
+/** Answered when the change on GitHub is no longer the version the admin looked at. */
+const REVIEW_STALE_MESSAGE =
+  'The change was updated after it was loaded. Review the new version, then approve again.';
+
+/**
+ * True when `sha` is the merge commit a branch update creates on top of
+ * `reviewed`: exactly two parents, the reviewed head first. A client save is
+ * an ordinary commit with one parent, so it never passes.
+ */
+async function isBranchUpdate(
+  client: GitHubClient,
+  owner: string,
+  repo: string,
+  sha: string | undefined,
+  reviewed: string,
+): Promise<boolean> {
+  if (!sha) return false;
+  const parents = await client.getCommitParents(owner, repo, sha);
+  return parents.length === 2 && parents[0] === reviewed;
+}
+
 /** Resolves the session and enforces the admin-only guard. */
 async function requireAdmin(
   request: Request,
@@ -113,6 +134,7 @@ export const reviewRoutes = {
             updatedAt: pr.updated_at,
             clientId: record ? clientId : null,
             label: record?.label ?? null,
+            headSha: pr.head.sha ?? '',
           });
         }
       }
@@ -142,6 +164,14 @@ export const reviewRoutes = {
       if (!isValidOwnerRepo(owner, repo)) {
         return jsonError('invalid_input', 'Invalid repository reference', 400);
       }
+      // The version the admin looked at: the queue's headSha. A direct API
+      // call may omit it; anything else must be a full commit sha.
+      const body = (await request.json().catch(() => null)) as { headSha?: unknown } | null;
+      const requested = body?.headSha;
+      if (requested != null && (typeof requested !== 'string' || !/^[0-9a-f]{40}$/.test(requested))) {
+        return jsonError('invalid_input', 'Invalid head sha', 400);
+      }
+      const headSha = typeof requested === 'string' ? requested : null;
 
       // Audit 2026-12-14: the number from the queue must belong to a review
       // PR that is still open, still on a cms/* branch, and still aimed at
@@ -170,12 +200,37 @@ export const reviewRoutes = {
         );
       }
 
+      // Approve merges only the version the admin saw (review 2026-12-19,
+      // finding 7): a client save that landed since the queue loaded must
+      // not go live unreviewed. The one other head accepted is the merge
+      // commit an earlier branch update left behind. `pinned` is the head
+      // the merge is tied to; without a headSha nothing is pinned.
+      let pinned = headSha;
+      if (pinned && pr.head.sha !== pinned) {
+        if (!(await isBranchUpdate(client, owner, repo, pr.head.sha, pinned))) {
+          return jsonError('review_stale', REVIEW_STALE_MESSAGE, 409);
+        }
+        pinned = pr.head.sha ?? pinned;
+      }
+
       try {
         // Routine staleness first: merge the production branch into the review
         // branch so the merge itself succeeds. A no-op update and a real
         // conflict both answer 422 here — the merge below is the verdict.
-        await client.updatePullRequestBranch(owner, repo, number).catch(() => {});
-        await client.mergePullRequest(owner, repo, number);
+        await client.updatePullRequestBranch(owner, repo, number, pinned ?? undefined).catch(() => {});
+        if (pinned) {
+          // The update replaced the head with a merge commit. Re-read it and
+          // accept only that commit — a client save that landed meanwhile
+          // sits on top of it and is refused.
+          const updated = await client.getPullRequest(owner, repo, number);
+          if (updated.head.sha !== pinned) {
+            if (!(await isBranchUpdate(client, owner, repo, updated.head.sha, pinned))) {
+              return jsonError('review_stale', REVIEW_STALE_MESSAGE, 409);
+            }
+            pinned = updated.head.sha ?? pinned;
+          }
+        }
+        await client.mergePullRequest(owner, repo, number, pinned ?? undefined);
         // The merged review branch is deleted BEST-EFFORT (consensus
         // 2026-12-15, superseding Task 11's propagate-then-502 ruling):
         // the merge already succeeded, so every delete failure — a

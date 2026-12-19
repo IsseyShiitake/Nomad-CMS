@@ -211,6 +211,7 @@ export interface Messages {
     reviewOff: string;
     reviewToggleAria: string;
     reviewApproveFailed: string;
+    reviewApproveStale: string;
     reviewApprovePublishFailed: string;
     reviewRejectFailed: string;
     confirmRejectTitle: string;
@@ -527,6 +528,8 @@ export const en: Messages = {
     reviewToggleAria: 'Require approval for {label}',
     reviewApproveFailed:
       'The change conflicts with the current site content. Open it on GitHub to resolve, then merge.',
+    reviewApproveStale:
+      'The client saved a newer version after this page loaded. Check the new version, then approve again.',
     reviewApprovePublishFailed: 'Approved, but publishing to a hosting platform failed — use Publish on the pages list.',
     reviewRejectFailed: 'Failed to reject the change. Please try again.',
     confirmRejectTitle: 'Reject this change',
@@ -898,6 +901,8 @@ export const fr: Messages = {
     reviewToggleAria: 'Exiger une validation pour {label}',
     reviewApproveFailed:
       'La modification est en conflit avec le contenu actuel du site. Ouvrez-la sur GitHub pour la résoudre, puis fusionnez.',
+    reviewApproveStale:
+      'Le client a enregistré une version plus récente après le chargement de cette page. Vérifiez la nouvelle version, puis approuvez à nouveau.',
     reviewApprovePublishFailed: 'Approuvé, mais la publication vers une plateforme a échoué — utilisez Publier dans la liste des pages.',
     reviewRejectFailed: 'Échec du rejet de la modification. Veuillez réessayer.',
     confirmRejectTitle: 'Rejeter cette modification',

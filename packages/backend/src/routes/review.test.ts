@@ -58,12 +58,12 @@ async function data<T>(response: Response): Promise<T> {
 }
 
 /** A pull request payload as GitHub returns it. */
-function pr(number: number, head: string, state = 'open') {
+function pr(number: number, head: string, state = 'open', sha = `sha-${number}`) {
   return {
     number,
     title: `CMS changes from ACME Corp #${number}`,
     html_url: `https://github.com/octocat/site/pull/${number}`,
-    head: { ref: head },
+    head: { ref: head, sha },
     base: { ref: 'main' },
     updated_at: '2026-11-09T00:00:00Z',
     state,
@@ -79,6 +79,11 @@ interface GithubState {
   mergedPulls: number[];
   /** sha the contents PUT last carried (branch routing evidence). */
   writes: Array<{ path: string; branch?: string; sha: string | null }>;
+  /** commit sha → parent shas (default: one root parent). */
+  parents: Map<string, string[]>;
+  /** Bodies of the merge and update-branch calls, in order. */
+  mergeBodies: Array<Record<string, unknown>>;
+  updateBodies: Array<Record<string, unknown>>;
 }
 
 /** Stubs global fetch with a GitHub-API router driven by `state`. */
@@ -146,10 +151,24 @@ function stubGithub(state: GithubState): Mock {
       }
       return json([...state.openPulls.values()]);
     }
+    // Commit parents (the approve route checks a branch update's merge commit).
+    const commitMatch = /^\/repos\/octocat\/site\/commits\/([0-9a-f]+)$/.exec(path);
+    if (method === 'GET' && commitMatch) {
+      const sha = commitMatch[1]!;
+      return json({
+        sha,
+        parents: (state.parents.get(sha) ?? ['root']).map((parent) => ({ sha: parent })),
+      });
+    }
     // PR lifecycle.
     const prNumber = /^\/repos\/octocat\/site\/pulls\/(\d+)\/(merge|update-branch)$/.exec(path);
     if (prNumber && method === 'PUT') {
-      if (prNumber[2] === 'update-branch') return json({ message: 'up to date' }, 202);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (prNumber[2] === 'update-branch') {
+        state.updateBodies.push(body);
+        return json({ message: 'up to date' }, 202);
+      }
+      state.mergeBodies.push(body);
       state.mergedPulls.push(Number(prNumber[1]));
       state.openPulls.delete('cms/acme-corp');
       return json({ merged: true });
@@ -196,7 +215,7 @@ describe('review workflow', () => {
   beforeEach(async () => {
     ({ kv } = mockKv());
     ctx = { env: makeEnv(kv) };
-    github = { branches: new Map(), openPulls: new Map(), closedPulls: [], mergedPulls: [], writes: [] };
+    github = { branches: new Map(), openPulls: new Map(), closedPulls: [], mergedPulls: [], writes: [], parents: new Map(), mergeBodies: [], updateBodies: [] };
     fetchMock = stubGithub(github);
 
     const sessions = new SessionManager(kv, KEY);
@@ -572,6 +591,20 @@ describe('review workflow', () => {
     expect(pulls.map((pull) => pull.number)).toEqual([7]);
   });
 
+  it('lists each change with the head sha the admin saw (review 2026-12-19, finding 7)', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', 'd'.repeat(40)));
+
+    const response = await reviewRoutes.handle(
+      '/',
+      new Request('http://localhost/api/review', {
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    const pulls = await data<Array<{ number: number; headSha: string }>>(response);
+    expect(pulls.map((pull) => pull.headSha)).toEqual(['d'.repeat(40)]);
+  });
+
   it('maps an upstream 409 merge answer to merge_conflict (no dead success branch)', async () => {
     // The old code treated GitHubError 409 as "already merged, fall through
     // to publishing" — but a 409 never arrives as a GitHubError (the client
@@ -729,7 +762,7 @@ describe('review merge/close validation (audit 2026-12-14)', () => {
   beforeEach(async () => {
     ({ kv } = mockKv());
     ctx = { env: makeEnv(kv) };
-    github = { branches: new Map(), openPulls: new Map(), closedPulls: [], mergedPulls: [], writes: [] };
+    github = { branches: new Map(), openPulls: new Map(), closedPulls: [], mergedPulls: [], writes: [], parents: new Map(), mergeBodies: [], updateBodies: [] };
     fetchMock = stubGithub(github);
     const sessions = new SessionManager(kv, KEY);
     adminSession = await sessions.createSession('ghp_admin', {
@@ -744,12 +777,17 @@ describe('review merge/close validation (audit 2026-12-14)', () => {
     vi.unstubAllGlobals();
   });
 
-  function mergeRequest(number = 7) {
+  function mergeRequest(number = 7, body?: unknown) {
     return reviewRoutes.handle(
       `/octocat/site/${number}/merge`,
       new Request(`http://localhost/api/review/octocat/site/${number}/merge`, {
         method: 'POST',
-        headers: { Cookie: `__Host-cms_session=${adminSession}`, 'X-CSRF-Token': 'test' },
+        headers: {
+          Cookie: `__Host-cms_session=${adminSession}`,
+          'X-CSRF-Token': 'test',
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
       ctx,
     );
@@ -783,6 +821,90 @@ describe('review merge/close validation (audit 2026-12-14)', () => {
     expect(response.status).toBe(409);
     const body = (await response.json()) as { error: { code: string } };
     expect(body.error.code).toBe('invalid_review_target');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  // Approve pins the merge to the version the admin saw (review 2026-12-19,
+  // finding 7). The queue lists each change with its head sha; the merge
+  // refuses any other head, follows the branch update the route itself makes
+  // (a merge commit whose first parent is the reviewed head), and refuses a
+  // client commit that landed meanwhile.
+  const REVIEWED = 'a'.repeat(40);
+  const CLIENT_SAVE = 'b'.repeat(40);
+  const UPDATE_MERGE = 'c'.repeat(40);
+
+  /** Makes the stub's update-branch answer 202 and move the PR head to
+   * `head` with the given parents — what GitHub's branch update does. */
+  function branchUpdateLands(head: string, parents: string[]): void {
+    github.parents.set(head, parents);
+    const inner = fetchMock.getMockImplementation()!;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.endsWith('/pulls/7/update-branch')) {
+          const answer = await inner(input, init);
+          github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', head));
+          return answer;
+        }
+        return inner(input, init);
+      }),
+    );
+  }
+
+  it('refuses to merge a change whose head moved since the queue was loaded', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', CLIENT_SAVE));
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('review_stale');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('merges pinned to the reviewed head', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(200);
+    expect(github.updateBodies).toEqual([{ expected_head_sha: REVIEWED }]);
+    expect(github.mergeBodies).toEqual([{ merge_method: 'merge', sha: REVIEWED }]);
+  });
+
+  it('follows the branch update and merges the merge commit it created', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
+    branchUpdateLands(UPDATE_MERGE, [REVIEWED, 'prod-head']);
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(200);
+    expect(github.mergeBodies).toEqual([{ merge_method: 'merge', sha: UPDATE_MERGE }]);
+  });
+
+  it('refuses a client commit that landed while the branch was being updated', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
+    branchUpdateLands(CLIENT_SAVE, [REVIEWED]);
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('review_stale');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('a merge without a head sha is not pinned (direct API call)', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
+
+    const response = await mergeRequest(7);
+    expect(response.status).toBe(200);
+    expect(github.updateBodies).toEqual([{}]);
+    expect(github.mergeBodies).toEqual([{ merge_method: 'merge' }]);
+  });
+
+  it('rejects a malformed head sha', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+
+    const response = await mergeRequest(7, { headSha: 'not-a-sha' });
+    expect(response.status).toBe(400);
     expect(github.mergedPulls).not.toContain(7);
   });
 

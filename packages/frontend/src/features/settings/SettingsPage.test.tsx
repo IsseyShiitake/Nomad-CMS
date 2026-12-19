@@ -94,6 +94,7 @@ const PR: ReviewPullRequest = {
   updatedAt: '2026-11-15T00:00:00Z',
   clientId: 'acme-corp',
   label: 'ACME Corp',
+  headSha: 'a'.repeat(40),
 };
 
 function renderPage() {
@@ -224,6 +225,24 @@ describe('SettingsPage approve/reset in-flight guards (audit 2026-12-14)', () =>
       expect(screen.getByRole('button', { name: 'Approve & publish' })).not.toBeNull();
     });
     expect(vi.mocked(mergeReviewPullRequest)).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the head the admin saw and explains when the client saved a newer version (review 2026-12-19, finding 7)', async () => {
+    happyMocks();
+    vi.mocked(listReviewPullRequests).mockResolvedValue([PR]);
+    vi.mocked(mergeReviewPullRequest).mockRejectedValue(
+      new ApiClientError(409, 'review_stale', 'The change was updated after it was loaded.'),
+    );
+
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve & publish' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/saved a newer version after this page loaded/)).not.toBeNull();
+    });
+    expect(vi.mocked(mergeReviewPullRequest)).toHaveBeenCalledWith('octocat', 'site', 7, PR.headSha);
+    // The queue is reloaded so the next approve pins the newer version.
+    expect(vi.mocked(listReviewPullRequests)).toHaveBeenCalledTimes(2);
   });
 
   it('sends only one password reset while it is in flight', async () => {

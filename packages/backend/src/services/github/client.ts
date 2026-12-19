@@ -129,7 +129,8 @@ export interface GitHubPullRequest {
   html_url: string;
   /** 'open' | 'closed' — the review routes validate a PR is still open. */
   state: string;
-  head: { ref: string };
+  /** `sha` is the head commit — the version an approval is pinned to. */
+  head: { ref: string; sha?: string };
   base: { ref: string };
   updated_at: string | null;
 }
@@ -616,31 +617,51 @@ export class GitHubClient {
 
   /**
    * Merges the base branch into a pull request's branch (best-effort
-   * staleness clearance before merging). `expected_head_sha` is deliberately
-   * OMITTED: sending null is rejected by GitHub (422) on every call, which
-   * made this step dead (audit 2026-11-15). A no-op update or a conflict
-   * still surface as GitHubError 422 — the caller proceeds to merge and
-   * lets a real conflict fail there.
+   * staleness clearance before merging). `expectedHeadSha` is sent ONLY
+   * when given: sending null is rejected by GitHub (422) on every call,
+   * which made this step dead (audit 2026-11-15). With a sha the update
+   * aborts (409) if the head moved in the meantime. A no-op update or a
+   * conflict still surface as GitHubError 422 — the caller proceeds to
+   * merge and lets a real conflict fail there.
    */
-  async updatePullRequestBranch(owner: string, repo: string, number: number): Promise<void> {
+  async updatePullRequestBranch(
+    owner: string,
+    repo: string,
+    number: number,
+    expectedHeadSha?: string,
+  ): Promise<void> {
     await this.request(`/repos/${owner}/${repo}/pulls/${number}/update-branch`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify(expectedHeadSha ? { expected_head_sha: expectedHeadSha } : {}),
     });
   }
 
   /**
    * Merges a pull request with a merge commit. Throws GitHubError 405 when
    * the pull request is not mergeable (conflicts) — the caller maps that to
-   * a "resolve on GitHub" response.
+   * a "resolve on GitHub" response. With `headSha` GitHub refuses (409) any
+   * other head, so only the reviewed version can merge.
    */
-  async mergePullRequest(owner: string, repo: string, number: number): Promise<void> {
+  async mergePullRequest(
+    owner: string,
+    repo: string,
+    number: number,
+    headSha?: string,
+  ): Promise<void> {
     await this.request(`/repos/${owner}/${repo}/pulls/${number}/merge`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ merge_method: 'merge' }),
+      body: JSON.stringify({ merge_method: 'merge', ...(headSha ? { sha: headSha } : {}) }),
     });
+  }
+
+  /** The parent shas of one commit, oldest first. */
+  async getCommitParents(owner: string, repo: string, sha: string): Promise<string[]> {
+    const data = await this.request<{ parents: Array<{ sha: string }> }>(
+      `/repos/${owner}/${repo}/commits/${encodeURIComponent(sha)}`,
+    );
+    return data.parents.map((parent) => parent.sha);
   }
 
   /** Closes a pull request without merging (the reject action). */
