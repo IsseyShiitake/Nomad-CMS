@@ -408,7 +408,7 @@ async function uploadImageToRef(
  * API save — the same committed-placeholder 404 the client guard prevents.
  *
  * Substring matching is intentionally conservative: the exact placeholder
- * strings the editor generates (`src="/images/placeholder.png"`,
+ * strings the editor generates (`src="/__cms-placeholder__.png"`,
  * `<p>New p</p>`) are what a committed placeholder looks like serialized;
  * prose that merely mentions them is vanishingly rare in real pages.
  */

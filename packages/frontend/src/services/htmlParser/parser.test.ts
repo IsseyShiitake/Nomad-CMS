@@ -208,7 +208,7 @@ describe('DomHtmlParser insert', () => {
     const source = doc.sourceHtml;
     const h1Index = source.indexOf('>Heading</h1>');
     expect(source.indexOf('>New h2</h2>')).toBeLessThan(h1Index);
-    expect(source.indexOf('<img src="/images/placeholder.png"')).toBeGreaterThan(h1Index);
+    expect(source.indexOf('<img src="/__cms-placeholder__.png"')).toBeGreaterThan(h1Index);
   });
 
   it('rejects insertions without a tag', () => {
@@ -316,7 +316,7 @@ describe('DomHtmlParser sibling adoption', () => {
     // width/height described the OLD image and are not copied (audit
     // 2026-12-17); src stays the placeholder.
     expect(outcome.document?.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="" class="tile" loading="lazy">',
+      '<img src="/__cms-placeholder__.png" alt="" class="tile" loading="lazy">',
     );
   });
 
@@ -362,7 +362,7 @@ describe('DomHtmlParser sibling adoption', () => {
     });
     expect(outcome.error).toBeNull();
     expect(outcome.document?.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="">',
+      '<img src="/__cms-placeholder__.png" alt="">',
     );
   });
 
@@ -387,7 +387,7 @@ describe('DomHtmlParser sibling adoption', () => {
     expect(outcome.error).toBeNull();
     // width/height stay behind with the old image (audit 2026-12-17).
     expect(outcome.document?.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="" class="big">',
+      '<img src="/__cms-placeholder__.png" alt="" class="big">',
     );
   });
 
@@ -812,11 +812,11 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     expect(figures).toHaveLength(3);
     expect(html.match(/<img src="images\/a\.png"/g)).toHaveLength(1);
     expect(html).toContain(
-      '<img src="/images/placeholder.png" alt="" class="thumb" loading="lazy">',
+      '<img src="/__cms-placeholder__.png" alt="" class="thumb" loading="lazy">',
     );
     // The clone follows the anchor cell.
     const anchorEnd = html.indexOf('images/a.png');
-    const cloneIndex = html.indexOf('/images/placeholder.png');
+    const cloneIndex = html.indexOf('/__cms-placeholder__.png');
     expect(cloneIndex).toBeGreaterThan(anchorEnd);
   });
 
@@ -841,7 +841,7 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     const html = outcome.document!.sourceHtml;
     expect((html.match(/<li>/g) ?? []).length).toBe(3);
     // The clone precedes the anchor cell (insert-above).
-    expect(html.indexOf('/images/placeholder.png')).toBeLessThan(html.indexOf('images/one.png'));
+    expect(html.indexOf('/__cms-placeholder__.png')).toBeLessThan(html.indexOf('images/one.png'));
   });
 
   it('keeps direct-sibling image rows growing as siblings (no wrapper)', () => {
@@ -868,8 +868,8 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     // Still one .row div; three sibling images inside it.
     expect((html.match(/<div class="row">/g) ?? []).length).toBe(1);
     expect(html).toContain('images/a.png');
-    expect(html.indexOf('/images/placeholder.png')).toBeGreaterThan(html.indexOf('images/a.png'));
-    expect(html.indexOf('/images/placeholder.png')).toBeLessThan(html.indexOf('images/b.png'));
+    expect(html.indexOf('/__cms-placeholder__.png')).toBeGreaterThan(html.indexOf('images/a.png'));
+    expect(html.indexOf('/__cms-placeholder__.png')).toBeLessThan(html.indexOf('images/b.png'));
   });
 
   it('leaves a single (non-repeating) figure alone — the old in-cell insert', () => {
@@ -890,7 +890,7 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     // No same-tag siblings → no unit → the image joins inside the figure.
     expect((outcome.document!.sourceHtml.match(/<figure class="spotlight">/g) ?? []).length).toBe(1);
     expect(outcome.document!.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="" class="big">',
+      '<img src="/__cms-placeholder__.png" alt="" class="big">',
     );
   });
 
@@ -951,8 +951,8 @@ describe('DomHtmlParser wrapper-based grid inserts (audit 2026-11-15)', () => {
     // …no empty cell was committed…
     expect(html.match(/<li[^>]*><\/li>/g)).toBeNull();
     // …and the placeholder sits inside its own cloned cell, CMS-marked.
-    expect(html).toContain('<img src="/images/placeholder.png"');
-    const placeholderIdx = html.indexOf('/images/placeholder.png');
+    expect(html).toContain('<img src="/__cms-placeholder__.png"');
+    const placeholderIdx = html.indexOf('/__cms-placeholder__.png');
     expect(html.slice(0, placeholderIdx).lastIndexOf('<li')).toBeGreaterThan(-1);
   });
 });
@@ -982,7 +982,7 @@ describe('DomHtmlParser cell detection climbs wrappers (audit 2026-12-17, image-
     expect((html.match(/<figure>/g) ?? []).length).toBe(3);
 
     const committed = new DOMParser().parseFromString(html, 'text/html');
-    const placeholder = committed.querySelector('img[src="/images/placeholder.png"]');
+    const placeholder = committed.querySelector('img[src="/__cms-placeholder__.png"]');
     expect(placeholder).not.toBeNull();
     // The fresh image sits in its OWN cell — one that does not hold the old
     // photo — never inside the anchor's link, which keeps only the old image.
@@ -1018,7 +1018,7 @@ describe('DomHtmlParser cell detection climbs wrappers (audit 2026-12-17, image-
     expect((html.match(/<figure>/g) ?? []).length).toBe(3);
 
     const committed = new DOMParser().parseFromString(html, 'text/html');
-    const placeholder = committed.querySelector('img[src="/images/placeholder.png"]')!;
+    const placeholder = committed.querySelector('img[src="/__cms-placeholder__.png"]')!;
     // The fresh image lives in its own figure cell, outside the OLD picture.
     const cell = placeholder.closest('figure')!;
     expect(cell.querySelector('img[src="images/a.png"]')).toBeNull();
@@ -1049,7 +1049,7 @@ describe('DomHtmlParser cell detection climbs wrappers (audit 2026-12-17, image-
     // Three CARD cells now — the clone is a card, not a bare img in .media.
     expect((html.match(/<div class="card">/g) ?? []).length).toBe(3);
     const committed = new DOMParser().parseFromString(html, 'text/html');
-    const placeholder = committed.querySelector('img[src="/images/placeholder.png"]')!;
+    const placeholder = committed.querySelector('img[src="/__cms-placeholder__.png"]')!;
     const cell = placeholder.closest('.card')!;
     expect(cell.querySelector('img[src="images/a.png"]')).toBeNull();
     // The anchor's own media wrapper keeps the old image only.
@@ -1081,7 +1081,7 @@ describe('DomHtmlParser cell detection climbs wrappers (audit 2026-12-17, image-
     expect(outcome.document!.sourceHtml).toBe(
       source.replace(
         '<a href="images/a.png"><img src="images/a.png" class="thumb"></a>',
-        '<a href="images/a.png"><img src="images/a.png" class="thumb"><img src="/images/placeholder.png" alt="" class="thumb"></a>',
+        '<a href="images/a.png"><img src="images/a.png" class="thumb"><img src="/__cms-placeholder__.png" alt="" class="thumb"></a>',
       ),
     );
     expect((outcome.document!.sourceHtml.match(/<div class="card">/g) ?? []).length).toBe(2);
@@ -1110,7 +1110,7 @@ describe('DomHtmlParser cell detection climbs wrappers (audit 2026-12-17, image-
     expect(outcome.document!.sourceHtml).toBe(
       source.replace(
         '<img src="images/a.png" class="tile"><img src="images/a2.png" class="tile">',
-        '<img src="images/a.png" class="tile"><img src="/images/placeholder.png" alt="" class="tile"><img src="images/a2.png" class="tile">',
+        '<img src="images/a.png" class="tile"><img src="/__cms-placeholder__.png" alt="" class="tile"><img src="images/a2.png" class="tile">',
       ),
     );
     expect((outcome.document!.sourceHtml.match(/<li>/g) ?? []).length).toBe(2);
@@ -1160,7 +1160,7 @@ describe('DomHtmlParser cloned cell hygiene (audit 2026-12-17)', () => {
     expect((html.match(/data-full=/g) ?? []).length).toBe(2);
 
     const committed = new DOMParser().parseFromString(html, 'text/html');
-    const cloneLink = committed.querySelector('img[src="/images/placeholder.png"]')!
+    const cloneLink = committed.querySelector('img[src="/__cms-placeholder__.png"]')!
       .closest('a')!;
     expect(cloneLink.hasAttribute('href')).toBe(false);
     expect(cloneLink.getAttribute('data-lightbox')).toBe('gallery');
@@ -1207,7 +1207,7 @@ describe('DomHtmlParser cloned cell hygiene (audit 2026-12-17)', () => {
     expect(html).toContain('Cap one');
     // The fresh cell holds exactly one image and no caption text.
     const committed = new DOMParser().parseFromString(html, 'text/html');
-    const cloneCell = committed.querySelector('img[src="/images/placeholder.png"]')!
+    const cloneCell = committed.querySelector('img[src="/__cms-placeholder__.png"]')!
       .closest('figure')!;
     expect(cloneCell.querySelector('figcaption')).toBeNull();
   });
@@ -1234,7 +1234,7 @@ describe('DomHtmlParser cloned cell hygiene (audit 2026-12-17)', () => {
     // The two originals keep their sources; the clone's stale <source>
     // (which would keep showing the OLD photo) is gone.
     expect((html.match(/<source /g) ?? []).length).toBe(2);
-    expect(html).toContain('<picture><img src="/images/placeholder.png"');
+    expect(html).toContain('<picture><img src="/__cms-placeholder__.png"');
   });
 });
 
@@ -1271,7 +1271,7 @@ describe('DomHtmlParser bare attributes inside the anchor cell (audit 2026-12-17
     expect(html).toBe(
       BARE_CELL_SOURCE.replace(
         '    <li><img data-editable src="images/one.png"></li>',
-        '    <li><img data-editable src="images/one.png"></li>\n    <li><img src="/images/placeholder.png" alt="" data-editable=""></li>',
+        '    <li><img data-editable src="images/one.png"></li>\n    <li><img src="/__cms-placeholder__.png" alt="" data-editable=""></li>',
       ),
     );
   });
@@ -1293,7 +1293,7 @@ describe('DomHtmlParser bare attributes inside the anchor cell (audit 2026-12-17
     expect(html).toBe(
       QUOTED_CELL_SOURCE.replace(
         '    <li><img data-editable="" src="images/one.png"></li>',
-        '    <li><img data-editable="" src="images/one.png"></li>\n    <li><img src="/images/placeholder.png" alt="" data-editable=""></li>',
+        '    <li><img data-editable="" src="images/one.png"></li>\n    <li><img src="/__cms-placeholder__.png" alt="" data-editable=""></li>',
       ),
     );
   });
@@ -1614,11 +1614,11 @@ describe('DomHtmlParser image adoption drops width/height (audit 2026-12-17)', (
     // The copied dimensions described the OLD photo; a different image has
     // its own aspect ratio — the new img carries none.
     expect(outcome.document!.sourceHtml).toContain(
-      '<img src="/images/placeholder.png" alt="" class="tile" loading="lazy" decoding="async">',
+      '<img src="/__cms-placeholder__.png" alt="" class="tile" loading="lazy" decoding="async">',
     );
     const fresh = new DOMParser()
       .parseFromString(outcome.document!.sourceHtml, 'text/html')
-      .querySelector('img[src="/images/placeholder.png"]')!;
+      .querySelector('img[src="/__cms-placeholder__.png"]')!;
     expect(fresh.hasAttribute('width')).toBe(false);
     expect(fresh.hasAttribute('height')).toBe(false);
     expect(fresh.getAttribute('class')).toBe('tile');
@@ -1735,8 +1735,8 @@ describe('DomHtmlParser element uid identity (audit 2026-12-14, D5)', () => {
     });
     const elements = outcome.document!.elements;
     // Document order: A, B, fresh placeholder.
-    expect(elements.map((e) => e.src)).toEqual(['/a.png', '/b.png', '/images/placeholder.png']);
-    const fresh = elements.find((e) => e.src === '/images/placeholder.png')!;
+    expect(elements.map((e) => e.src)).toEqual(['/a.png', '/b.png', '/__cms-placeholder__.png']);
+    const fresh = elements.find((e) => e.src === '/__cms-placeholder__.png')!;
     expect(beforeUids.has(fresh.uid)).toBe(false);
     expect(elements.find((e) => e.uid === a.uid)?.src).toBe('/a.png');
     expect(elements.find((e) => e.uid === b.uid)?.src).toBe('/b.png');
