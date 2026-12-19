@@ -6,7 +6,7 @@
  * unknown (null/omitted) repositories stay listed.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listDeployProjects, listRepositories, getSession } from '@/api';
 import { AuthProvider } from '@/services/auth';
@@ -46,6 +46,36 @@ const ADMIN_SESSION = {
   kind: 'admin' as const,
   repoLock: null,
 };
+
+const CLIENT_SESSION = {
+  user: { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+  kind: 'client' as const,
+  repoLock: { owner: 'octocat', repo: 'site' },
+};
+
+/** Shows the router's current path. */
+function LocationProbe() {
+  return <div data-testid="location">{useLocation().pathname}</div>;
+}
+
+/** Renders the page with a client area next to it, to see where a client lands. */
+function renderPageWithClientRoute() {
+  return render(
+    <MemoryRouter>
+      <I18nProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <LocationProbe />
+            <Routes>
+              <Route path="/" element={<RepositoriesPage />} />
+              <Route path="/client" element={<p>client area</p>} />
+            </Routes>
+          </AuthProvider>
+        </ThemeProvider>
+      </I18nProvider>
+    </MemoryRouter>,
+  );
+}
 
 function makeRepo(overrides: Partial<Repository> & { name: string }): Repository {
   return {
@@ -136,5 +166,16 @@ describe('RepositoriesPage', () => {
       expect(screen.getByText('1 repository')).not.toBeNull();
     });
     expect(screen.queryByText('1 repositories')).toBeNull();
+  });
+
+  it('sends a client to their own area instead of the admin workspace (review 2026-12-19, finding 14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(CLIENT_SESSION);
+
+    renderPageWithClientRoute();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location').textContent).toBe('/client');
+    });
+    expect(screen.getByText('client area')).not.toBeNull();
   });
 });

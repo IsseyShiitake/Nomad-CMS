@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, Navigate, useParams } from 'react-router';
 import type { PageSummary, Repository, RepositoryFile } from '@cms/shared';
 import { listContents, listPages, ApiClientError } from '@/api';
 import { PublishPanel } from '@/features/publish/PublishPanel';
@@ -46,7 +46,7 @@ function formatBytes(bytes: number): string {
 export function PagesPage() {
   const { m } = useI18n();
   const { owner = '', repo = '' } = useParams<NavState>();
-  const { isAuthenticated, isLoading: authLoading, login } = useAuth();
+  const { isAuthenticated, isAdmin, isLoading: authLoading, login } = useAuth();
   const { loginError, handleLogin } = useGithubLogin(login);
 
   const [htmlFiles, setHtmlFiles] = useState<PageSummary[]>([]);
@@ -196,6 +196,9 @@ export function PagesPage() {
       </section>
     );
   }
+  // A client edits through their own area, not the admin's page list
+  // (review 2026-12-19, finding 14).
+  if (!isAdmin) return <Navigate to="/client" replace />;
   if (isLoading) return <Spinner />;
 
   return (

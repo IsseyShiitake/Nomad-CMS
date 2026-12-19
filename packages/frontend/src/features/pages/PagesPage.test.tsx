@@ -14,6 +14,7 @@ import {
   Route,
   RouterProvider,
   Routes,
+  useLocation,
 } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listPages, listContents, getDeployLinks, getSession, ApiClientError } from '@/api';
@@ -381,5 +382,46 @@ describe('PagesPage independent listing errors (review 2026-12-15, finding 6)', 
     // …and BOTH messages are visible — the pages failure may not overwrite
     // the contents failure either.
     expect(screen.getByText('Failed to list repository contents.')).not.toBeNull();
+  });
+});
+
+describe('PagesPage session and loading states (review 2026-12-19)', () => {
+  const CLIENT_SESSION = {
+    user: { id: 0, login: 'acme', name: 'acme', avatarUrl: null },
+    kind: 'client' as const,
+    repoLock: { owner: 'octocat', repo: 'site' },
+  };
+
+  /** Shows the router's current path. */
+  function LocationProbe() {
+    return <div data-testid="location">{useLocation().pathname}</div>;
+  }
+
+  it('sends a client to their own area instead of the admin pages (finding 14)', async () => {
+    vi.mocked(getSession).mockResolvedValue(CLIENT_SESSION);
+    vi.mocked(listPages).mockResolvedValue(PAGES);
+    vi.mocked(listContents).mockResolvedValue(CONTENTS);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+
+    render(
+      <MemoryRouter initialEntries={['/repositories/octocat/site']}>
+        <I18nProvider>
+          <ThemeProvider>
+            <AuthProvider>
+              <LocationProbe />
+              <Routes>
+                <Route path="/repositories/:owner/:repo" element={<PagesPage />} />
+                <Route path="/client" element={<p>client area</p>} />
+              </Routes>
+            </AuthProvider>
+          </ThemeProvider>
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location').textContent).toBe('/client');
+    });
+    expect(screen.getByText('client area')).not.toBeNull();
   });
 });
