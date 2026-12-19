@@ -6,10 +6,13 @@
  * the shrink needs the image dimensions (and EXIF orientation) before the
  * decode. Only the first 64 KiB is read; the file itself is never loaded.
  *
- * Supported headers: JPEG (SOF dimensions + APP1 EXIF orientation), PNG
- * IHDR, WebP VP8/VP8L/VP8X and GIF screen descriptor. Anything else (AVIF,
- * HEIC, an unknown or malformed header, a truncated JPEG before SOS) returns
- * null, which leaves the caller on the pre-existing unbounded decode path.
+ * Supported headers: JPEG (SOF dimensions + APP1 EXIF orientation), PNG IHDR
+ * plus chunks up to IDAT, WebP VP8/VP8L/VP8X and GIF screen descriptor.
+ * WebP/PNG files that may carry EXIF orientation return null rather than
+ * reporting "no orientation", so a rotated image is never bounded from its
+ * unrotated dimensions. Anything else (AVIF, HEIC, an unknown or malformed
+ * header, a truncated JPEG before SOS) also returns null, which leaves the
+ * caller on the pre-existing unbounded decode path.
  */
 
 /** Maximum number of leading bytes read by the probe (64 KiB). */
@@ -21,7 +24,7 @@ export interface ImageProbe {
   width: number;
   /** Height after applying EXIF orientation. */
   height: number;
-  /** EXIF orientation 1-8, or null when the format carries none. */
+  /** EXIF orientation 1-8, or null when none is known. */
   orientation: number | null;
 }
 
@@ -55,7 +58,7 @@ export function parseImageHeader(bytes: Uint8Array): ImageProbe | null {
     const width = ((bytes[16]! << 24) | (bytes[17]! << 16) | (bytes[18]! << 8) | bytes[19]!) >>> 0;
     const height = ((bytes[20]! << 24) | (bytes[21]! << 16) | (bytes[22]! << 8) | bytes[23]!) >>> 0;
     if (!width || !height) return null;
-    return { width, height, orientation: null };
+    return parsePng(bytes, width, height);
   }
   if (
     bytes.length >= 10 &&
@@ -86,6 +89,43 @@ export function parseImageHeader(bytes: Uint8Array): ImageProbe | null {
   }
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
     return parseJpeg(bytes);
+  }
+  return null;
+}
+
+/**
+ * Walks PNG chunks from offset 8 until the first IDAT. Per the PNG
+ * specification eXIf precedes IDAT; seeing one means the orientation is not
+ * known from the IHDR. A walk that cannot reach IDAT inside the header slice
+ * is also treated as unknown (null) rather than bounded by guesswork.
+ */
+function parsePng(bytes: Uint8Array, width: number, height: number): ImageProbe | null {
+  let offset = 8;
+  let firstChunk = true;
+  while (offset + 8 <= bytes.length) {
+    const length =
+      ((bytes[offset]! << 24) |
+        (bytes[offset + 1]! << 16) |
+        (bytes[offset + 2]! << 8) |
+        bytes[offset + 3]!) >>>
+      0;
+    const type = String.fromCharCode(
+      bytes[offset + 4]!,
+      bytes[offset + 5]!,
+      bytes[offset + 6]!,
+      bytes[offset + 7]!,
+    );
+    if (firstChunk) {
+      if (type !== 'IHDR') return null;
+      firstChunk = false;
+    } else if (type === 'eXIf') {
+      return null;
+    } else if (type === 'IDAT') {
+      return { width, height, orientation: null };
+    }
+    const nextOffset = offset + 12 + length;
+    if (nextOffset > bytes.length) return null;
+    offset = nextOffset;
   }
   return null;
 }
@@ -211,6 +251,7 @@ function parseExifOrientation(data: Uint8Array): {
 
 /** Reads dimensions from the first WebP image chunk (VP8, VP8L or VP8X). */
 function parseWebp(bytes: Uint8Array): ImageProbe | null {
+  if (webpHasExifChunk(bytes)) return null;
   let offset = 12;
   while (offset + 8 <= bytes.length) {
     const fourcc = String.fromCharCode(
@@ -253,6 +294,7 @@ function parseWebp(bytes: Uint8Array): ImageProbe | null {
     }
     if (fourcc === 'VP8X') {
       if (dataOffset + 10 > bytes.length) return null;
+      if ((bytes[dataOffset]! & 0x08) !== 0) return null;
       const width =
         bytes[dataOffset + 4]! |
         (bytes[dataOffset + 5]! << 8) |
@@ -268,4 +310,27 @@ function parseWebp(bytes: Uint8Array): ImageProbe | null {
     offset = nextOffset;
   }
   return null;
+}
+
+/** True when an EXIF chunk appears in the WebP chunk list inside the header slice. */
+function webpHasExifChunk(bytes: Uint8Array): boolean {
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const fourcc = String.fromCharCode(
+      bytes[offset]!,
+      bytes[offset + 1]!,
+      bytes[offset + 2]!,
+      bytes[offset + 3]!,
+    );
+    if (fourcc === 'EXIF') return true;
+    const size = (bytes[offset + 4]! |
+      (bytes[offset + 5]! << 8) |
+      (bytes[offset + 6]! << 16) |
+      (bytes[offset + 7]! << 24)) >>>
+      0;
+    const nextOffset = offset + 8 + size + (size & 1);
+    if (nextOffset > bytes.length) return false;
+    offset = nextOffset;
+  }
+  return false;
 }

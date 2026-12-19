@@ -10,6 +10,98 @@ import { shrinkOversizeImage } from './shrink';
 
 const MB = 1024 * 1024;
 
+function bytes(...chunks: Array<number[] | Uint8Array>): Uint8Array<ArrayBuffer> {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function ascii(text: string): number[] {
+  return Array.from(text, (character) => character.charCodeAt(0));
+}
+
+function be32(value: number): number[] {
+  return [(value >>> 24) & 0xff, (value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
+}
+
+function le16(value: number): number[] {
+  return [value & 0xff, (value >> 8) & 0xff];
+}
+
+function le24(value: number): number[] {
+  return [value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff];
+}
+
+function le32(value: number): number[] {
+  return [value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff, (value >>> 24) & 0xff];
+}
+
+function exifTiff(orientation: number): Uint8Array<ArrayBuffer> {
+  return bytes(
+    ascii('II'),
+    le16(42),
+    le32(8),
+    le16(1),
+    le16(0x0112),
+    le16(3),
+    le32(1),
+    le16(orientation),
+    le16(0),
+    le32(0),
+  );
+}
+
+function pngChunk(type: string, data: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+  return bytes(be32(data.length), ascii(type), data, be32(0));
+}
+
+function pngHeaderFile(
+  name: string,
+  width: number,
+  height: number,
+  options: { exif?: boolean } = {},
+): File {
+  const parts: Uint8Array<ArrayBuffer>[] = [
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', bytes(be32(width), be32(height), [8, 2, 0, 0, 0])),
+  ];
+  if (options.exif) parts.push(pngChunk('eXIf', exifTiff(6)));
+  parts.push(pngChunk('IDAT', new Uint8Array([0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])));
+  parts.push(new Uint8Array(3 * MB));
+  return new File(parts, name, { type: 'image/png' });
+}
+
+function webpHeaderFile(
+  name: string,
+  width: number,
+  height: number,
+  options: { exifFlag?: boolean; exifChunk?: boolean } = {},
+): File {
+  const flags = options.exifFlag ? 0x08 : 0;
+  const chunks: Uint8Array<ArrayBuffer>[] = [
+    bytes(
+      ascii('VP8X'),
+      le32(10),
+      [flags],
+      [0, 0, 0],
+      le24(width - 1),
+      le24(height - 1),
+    ),
+  ];
+  if (options.exifChunk) {
+    const tiff = exifTiff(6);
+    chunks.push(bytes(ascii('EXIF'), le32(tiff.length), tiff));
+  }
+  const body = bytes(...chunks);
+  const header = bytes(ascii('RIFF'), le32(body.length + 4), ascii('WEBP'), body);
+  return new File([header, new Uint8Array(3 * MB)], name, { type: 'image/webp' });
+}
+
 /** Builds a JPEG whose header carries the dimensions and optional orientation. */
 function jpegHeaderFile(
   name: string,
@@ -213,6 +305,93 @@ describe('shrinkOversizeImage (audit follow-up, D9)', () => {
       resizeHeight: 1500,
       resizeQuality: 'high',
     });
+  });
+
+  it('leaves a VP8X WebP with the EXIF flag set on the full decode (no resize options)', async () => {
+    const webpFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/webp' });
+    const { decode } = stubCanvasApi([webpFits]);
+    const file = webpHeaderFile('rotated.webp', 4000, 3000, { exifFlag: true });
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+    const options = decode.mock.calls[0]?.[1];
+    expect(options).not.toHaveProperty('resizeWidth');
+    expect(options).not.toHaveProperty('resizeHeight');
+  });
+
+  it('leaves a WebP carrying an EXIF chunk on the full decode (no resize options)', async () => {
+    const webpFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/webp' });
+    const { decode } = stubCanvasApi([webpFits]);
+    const file = webpHeaderFile('tagged.webp', 4000, 3000, { exifChunk: true });
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+    const options = decode.mock.calls[0]?.[1];
+    expect(options).not.toHaveProperty('resizeWidth');
+    expect(options).not.toHaveProperty('resizeHeight');
+  });
+
+  it('leaves a PNG carrying an eXIf chunk on the full decode (no resize options)', async () => {
+    const pngFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/png' });
+    const { decode } = stubCanvasApi([pngFits]);
+    const file = pngHeaderFile('rotated.png', 4000, 3000, { exif: true });
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+    const options = decode.mock.calls[0]?.[1];
+    expect(options).not.toHaveProperty('resizeWidth');
+    expect(options).not.toHaveProperty('resizeHeight');
+  });
+
+  it('bounds the decode of a large unflagged VP8X WebP', async () => {
+    const webpFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/webp' });
+    const { decode, calls } = stubCanvasApi(
+      [webpFits],
+      { width: 4000, height: 3000 },
+      async (_file, options) => ({
+        width: options?.resizeWidth ?? 4000,
+        height: options?.resizeHeight ?? 3000,
+        close: vi.fn(),
+      }) as unknown as ImageBitmap,
+    );
+    const file = webpHeaderFile('plain.webp', 4000, 3000);
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, {
+      imageOrientation: 'from-image',
+      resizeWidth: 2000,
+      resizeHeight: 1500,
+      resizeQuality: 'high',
+    });
+    expect(calls.map((call) => [call.width, call.height])).toEqual([[2000, 1500]]);
+  });
+
+  it('bounds the decode of a plain PNG without eXIf', async () => {
+    const pngFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/png' });
+    const { decode, calls } = stubCanvasApi(
+      [pngFits],
+      { width: 4000, height: 3000 },
+      async (_file, options) => ({
+        width: options?.resizeWidth ?? 4000,
+        height: options?.resizeHeight ?? 3000,
+        close: vi.fn(),
+      }) as unknown as ImageBitmap,
+    );
+    const file = pngHeaderFile('plain.png', 4000, 3000);
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, {
+      imageOrientation: 'from-image',
+      resizeWidth: 2000,
+      resizeHeight: 1500,
+      resizeQuality: 'high',
+    });
+    expect(calls.map((call) => [call.width, call.height])).toEqual([[2000, 1500]]);
   });
 
   it('leaves a rotated photo (orientation 6) on the full decode and unchanged ladder', async () => {
