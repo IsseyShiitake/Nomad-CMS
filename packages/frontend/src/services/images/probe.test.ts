@@ -70,6 +70,25 @@ function exifSegment(orientation: number, littleEndian: boolean): Uint8Array<Arr
   return bytes([0xff, 0xe1], be16(payload.length + 2), payload);
 }
 
+function exifSegmentFromTiff(tiff: Uint8Array): Uint8Array<ArrayBuffer> {
+  const payload = bytes(ascii('Exif\0\0'), tiff);
+  return bytes([0xff, 0xe1], be16(payload.length + 2), payload);
+}
+
+function jpegWithExifTiff(tiff: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes(
+    [0xff, 0xd8],
+    exifSegmentFromTiff(tiff),
+    [0xff, 0xc0],
+    be16(11),
+    [8],
+    be16(3000),
+    be16(4000),
+    [1, 1, 0x11, 0],
+    [0xff, 0xda],
+  );
+}
+
 function jpegHeader(width: number, height: number, orientation?: number): Uint8Array<ArrayBuffer> {
   return bytes(
     [0xff, 0xd8],
@@ -192,10 +211,84 @@ describe('parseImageHeader', () => {
     });
   });
 
-  it('rejects a malformed EXIF block instead of guessing the orientation', () => {
-    const truncated = jpegHeader(4000, 3000, 6).slice(0, 26);
-    expect(parseImageHeader(truncated)).toBeNull();
-  });
+  const malformedTiffs: Array<[string, Uint8Array<ArrayBuffer>]> = [
+    ['empty TIFF block', new Uint8Array(0)],
+    ['bad byte order', bytes(ascii('XX'), le16(42), le32(8), le16(0), le32(0))],
+    ['bad TIFF magic', bytes(ascii('II'), le16(41), le32(8), le16(0), le32(0))],
+    ['IFD offset before the TIFF header', bytes(ascii('II'), le16(42), le32(4), le16(0), le32(0))],
+    [
+      'out-of-range IFD offset',
+      bytes(ascii('II'), le16(42), le32(1000), le16(0), le32(0)),
+    ],
+    ['truncated IFD entry table', bytes(ascii('II'), le16(42), le32(8), le16(2))],
+    [
+      'orientation entry with the wrong type',
+      bytes(
+        ascii('II'),
+        le16(42),
+        le32(8),
+        le16(1),
+        le16(0x0112),
+        le16(4),
+        le32(1),
+        le16(6),
+        le16(0),
+        le32(0),
+      ),
+    ],
+    [
+      'orientation entry with the wrong count',
+      bytes(
+        ascii('II'),
+        le16(42),
+        le32(8),
+        le16(1),
+        le16(0x0112),
+        le16(3),
+        le32(2),
+        le16(6),
+        le16(0),
+        le32(0),
+      ),
+    ],
+    [
+      'orientation entry with an out-of-range value',
+      bytes(
+        ascii('II'),
+        le16(42),
+        le32(8),
+        le16(1),
+        le16(0x0112),
+        le16(3),
+        le32(1),
+        le16(9),
+        le16(0),
+        le32(0),
+      ),
+    ],
+    [
+      'orientation entry with a zero value',
+      bytes(
+        ascii('II'),
+        le16(42),
+        le32(8),
+        le16(1),
+        le16(0x0112),
+        le16(3),
+        le32(1),
+        le16(0),
+        le16(0),
+        le32(0),
+      ),
+    ],
+  ];
+
+  it.each(malformedTiffs)(
+    'rejects a complete APP1 EXIF segment with a malformed TIFF block (%s)',
+    (_label, tiff) => {
+      expect(parseImageHeader(jpegWithExifTiff(tiff))).toBeNull();
+    },
+  );
 
   it('reads PNG IHDR dimensions', () => {
     expect(parseImageHeader(pngHeader(1200, 800))).toEqual({
