@@ -121,14 +121,20 @@ export function HostingPlatformsCard() {
     }
   };
 
-  /** Disconnects one platform. */
+  /** Disconnects one platform. The `connecting` state guards against a
+   * double-click: a second DELETE would 404 and show a false failure
+   * (review 2026-12-19, finding 16). */
   const handleDisconnect = async (platform: DeployPlatform) => {
+    if (connecting) return;
+    setConnecting(platform);
     setError(null);
     try {
       await disconnectPlatform(platform);
       await load();
     } catch {
       setError(m.deploy.connectFailed);
+    } finally {
+      setConnecting(null);
     }
   };
 
@@ -156,7 +162,12 @@ export function HostingPlatformsCard() {
             {connection.source === 'oauth' && (
               <span className="hosting-row__note">{m.deploy.sourceOauth}</span>
             )}
-            <button type="button" className="btn" onClick={() => void handleDisconnect(platform)}>
+            <button
+              type="button"
+              className="btn"
+              disabled={isConnecting}
+              onClick={() => void handleDisconnect(platform)}
+            >
               {m.deploy.disconnect}
             </button>
           </div>
