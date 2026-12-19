@@ -314,7 +314,10 @@ describe('InMemoryEditorController flatten detection', () => {
   <p>Call <a href="tel:+331">+33 1</a> or write to <a href="mailto:a@b.fr">a@b.fr</a>.</p>
 </body></html>`;
 
-  async function markupController() {
+  const SHIFT_FIXTURE = '<!doctype html><html><head></head><body><h1>Hello</h1><p>Intro</p><p><a href="/x">Call us</a> today</p></body></html>';
+  const linkedOf = (c: InMemoryEditorController) => c.document!.elements.find((e) => (e.textContent ?? '').includes('Call us'))!;
+
+  async function markupController(fixture = MARKUP_FIXTURE) {
     const controller = new InMemoryEditorController({
       parser: new DomHtmlParser(),
       owner: 'octocat',
@@ -328,7 +331,7 @@ describe('InMemoryEditorController flatten detection', () => {
     });
     vi.mocked(getPage).mockResolvedValue({
       path: 'index.html',
-      content: MARKUP_FIXTURE,
+      content: fixture,
       sha: 'sha-1',
       updatedAt: null,
     });
@@ -459,6 +462,30 @@ describe('InMemoryEditorController flatten detection', () => {
     // save confirm must not keep asking about markup that is already gone.
     controller.applyEdit({ elementId: linked.id, type: 'delete', value: null });
     expect(controller.flattenedMarkupEdits()).toEqual([]);
+  });
+
+  it('keeps the flatten warning when a later-inserted neighbour is deleted', async () => {   // test A
+    const controller = await markupController(SHIFT_FIXTURE);
+    const linkedId = linkedOf(controller).id;        // captured before the edit changes its text
+    controller.applyEdit({ elementId: linkedId, type: 'edit-text', value: 'Plain' });
+    expect(controller.flattenedMarkupEdits()).toHaveLength(1);
+    controller.applyEdit({ elementId: linkedId, type: 'insert-above', value: null, insertTag: 'p' });
+    const inserted = controller.document!.elements.find((e) => e.textContent === 'New p')!;
+    // The defect's mechanism: the inserted paragraph now carries the edited one's old id.
+    expect(inserted.id).toBe(linkedId);
+    controller.applyEdit({ elementId: inserted.id, type: 'delete', value: null });
+    expect(controller.document!.elements.some((e) => e.textContent === 'Plain')).toBe(true);
+    expect(controller.flattenedMarkupEdits()).toHaveLength(1);
+  });
+
+  it('drops the stale flatten warning when the edited element is deleted after an insert', async () => {   // test B
+    const controller = await markupController(SHIFT_FIXTURE);
+    const linkedId = linkedOf(controller).id;
+    controller.applyEdit({ elementId: linkedId, type: 'edit-text', value: 'Plain' });
+    controller.applyEdit({ elementId: linkedId, type: 'insert-above', value: null, insertTag: 'p' });
+    const edited = controller.document!.elements.find((e) => e.textContent === 'Plain')!;
+    controller.applyEdit({ elementId: edited.id, type: 'delete', value: null });
+    expect(controller.flattenedMarkupEdits()).toHaveLength(0);
   });
 });
 
