@@ -580,7 +580,9 @@ export class InMemoryEditorController implements EditorController {
         // document — sent with every save as uploadedPaths.
         this.uploadedImagePaths.add(asset.path);
       }
-      this.committedImagePaths.set(uid, path);
+      // A re-pick during this upload replaced the queue entry: the path
+      // belongs to the earlier file, so a retry must not reuse it.
+      if (this.pendingImageUploads.get(uid) === file) this.committedImagePaths.set(uid, path);
       srcUpdates.set(uid, path);
     }
 

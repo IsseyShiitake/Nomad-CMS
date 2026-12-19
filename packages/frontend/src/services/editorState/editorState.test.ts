@@ -919,6 +919,41 @@ describe('InMemoryEditorController queued photos follow their own image (audit 2
     expect(vi.mocked(savePage).mock.calls.at(-1)![3]).toContain('images/second.jpg');
   });
 
+  it('uploads the re-picked photo when the save is retried after a failed commit', async () => {   // test E
+    let releaseUpload!: () => void;
+    const gate = new Promise<void>((done) => { releaseUpload = done; });
+    const uploads: string[] = [];
+    const controller = new InMemoryEditorController({
+      parser: new DomHtmlParser(),
+      owner: 'octocat',
+      repo: 'site',
+      imageManager: {
+        // Same asset shape as imageManagerByFile; the first upload waits at the gate.
+        uploadImage: async (_owner, _repo, upload: File) => {
+          uploads.push(upload.name);
+          if (uploads.length === 1) await gate;
+          return { path: `images/${upload.name}`, name: upload.name, size: 10, mimeType: 'image/jpeg', sha: `sha-${upload.name}`, updatedAt: null };
+        },
+        listImages: async () => [],
+      },
+    });
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', content: PAGE_FIXTURE, sha: 'sha-1', updatedAt: null });
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    await controller.loadPage('index.html', 'generic');
+    controller.registerImageUpload(imgOf(controller).id, file('first.jpg'));
+    const saving = controller.save();                          // parks inside the upload of first.jpg
+    controller.registerImageUpload(imgOf(controller).id, file('second.jpg'));   // re-picked during that upload
+    vi.mocked(savePage).mockRejectedValueOnce(new ApiClientError(502, 'upstream', 'GitHub had a bad moment'));
+    releaseUpload();
+    await saving;
+    expect(controller.saveError).not.toBeNull();               // the first attempt died at the commit
+    await controller.save();                                   // the retry
+    expect(uploads).toEqual(['first.jpg', 'second.jpg']);
+    const committed = vi.mocked(savePage).mock.calls.at(-1)![3];
+    expect(committed).toContain('images/second.jpg');
+    expect(committed).not.toContain('images/first.jpg');
+  });
+
   it('clears a stale queue entry after a successful save', async () => {            // test D (characterization)
     const controller = await loadedController(PAGE_FIXTURE);
     controller.registerImageUpload(imgOf(controller).id, file('cat.jpg'));
