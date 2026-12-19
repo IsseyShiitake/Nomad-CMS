@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
@@ -16,10 +16,24 @@ import { Spinner } from '@/ui/components/Spinner';
 export function AppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const location = useLocation();
+  const mainRef = useRef<HTMLElement>(null);
+  const mounted = useRef(false);
 
   // Close the drawer whenever the route changes.
   useEffect(() => {
     setSidebarOpen(false);
+  }, [location.pathname]);
+
+  // After a route change the focus moves to the page content, so a screen
+  // reader lands on the new page instead of staying on the sidebar link
+  // (review 2026-12-19, finding 13). Not on the first render: the page
+  // itself decides where focus starts.
+  useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
+    mainRef.current?.focus();
   }, [location.pathname]);
 
   return (
@@ -30,7 +44,7 @@ export function AppLayout() {
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
         />
-        <main className="app-layout__content">
+        <main className="app-layout__content" ref={mainRef} tabIndex={-1}>
           <Suspense fallback={<Spinner />}>
             <Outlet />
           </Suspense>
