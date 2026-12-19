@@ -609,9 +609,13 @@ export function EditorView({
       <p className="breadcrumb">
         <Link to={backTo}>{backLabel}</Link> / {owner}/{repo} / {path}
       </p>
-      {message && <p className="page-status editor-page__message">{message}</p>}
+      {message && (
+        <p className="page-status editor-page__message" role="status">
+          {message}
+        </p>
+      )}
       {shrinkNote && (
-        <p className="page-status editor-page__message">
+        <p className="page-status editor-page__message" role="status">
           {fmt(m.editor.imageShrunk, { from: shrinkNote.from, to: shrinkNote.to })}
         </p>
       )}
@@ -628,7 +632,12 @@ export function EditorView({
         </p>
       )}
       {publishNote && (
-        <p className="page-status editor-page__message editor-page__publish-note">{publishNote}</p>
+        <p
+          className="page-status editor-page__message editor-page__publish-note"
+          role="status"
+        >
+          {publishNote}
+        </p>
       )}
       {saveError && (
         <ErrorBanner onDismiss={() => setSaveError(null)}>{describeSaveError(saveError, m)}</ErrorBanner>
@@ -692,6 +701,7 @@ export function EditorView({
               <button
                 type="button"
                 className={`scanner__toggle-btn${effectiveMode === 'generic' ? ' scanner__toggle-btn--active' : ''}`}
+                aria-pressed={effectiveMode === 'generic'}
                 disabled={isDirty || isSaving}
                 onClick={() => {
                   setFellBack(false);
@@ -703,6 +713,7 @@ export function EditorView({
               <button
                 type="button"
                 className={`scanner__toggle-btn${effectiveMode === 'editable' ? ' scanner__toggle-btn--active' : ''}`}
+                aria-pressed={effectiveMode === 'editable'}
                 disabled={isDirty || isSaving}
                 onClick={() => {
                   setFellBack(false);

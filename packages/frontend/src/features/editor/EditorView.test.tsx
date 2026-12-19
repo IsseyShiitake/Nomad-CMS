@@ -506,6 +506,64 @@ describe('EditorView save lock (review 2026-12-19)', () => {
     finishSave({ success: true, sha: 'sha-2', error: null } as never);
     await waitFor(() => expect(panel?.disabled).toBe(false));
   });
+
+  it('announces its status messages to screen readers (review 2026-12-19, finding 13)', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', sha: 'sha-1', updatedAt: null,
+      content: '<!doctype html><html><head></head><body><h1>Hello</h1></body></html>' });
+    vi.mocked(listImages).mockResolvedValue([]);
+    vi.mocked(getDeployLinks).mockResolvedValue([]);
+    vi.mocked(savePage).mockResolvedValue({ success: true, sha: 'sha-2', error: null });
+    const { container } = renderEditorViewInRouter(
+      <>
+        <I18nProvider>
+          <AuthProvider>
+            <EditorView
+              owner="octocat"
+              repo="site"
+              path="index.html"
+              backTo="/pages"
+              backLabel="Pages"
+            />
+          </AuthProvider>
+        </I18nProvider>
+      </>,
+    );
+    const textarea = await waitFor(() => { const el = container.querySelector('textarea'); expect(el).not.toBeNull(); return el!; });
+    fireEvent.change(textarea, { target: { value: 'Changed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    // "Page saved." must arrive as a status, not as plain text.
+    await waitFor(() => {
+      expect(screen.getAllByRole('status').some((el) => el.textContent === 'Page saved.')).toBe(true);
+    });
+  });
+
+  it('tells assistive technology which element mode is active (review 2026-12-19, finding 13)', async () => {
+    vi.mocked(getSession).mockResolvedValue(ADMIN_SESSION);
+    vi.mocked(getPage).mockResolvedValue({ path: 'index.html', sha: 'sha-1', updatedAt: null,
+      content: '<!doctype html><html><head></head><body><h1>Hello</h1></body></html>' });
+    vi.mocked(listImages).mockResolvedValue([]);
+    const { container } = renderEditorViewInRouter(
+      <>
+        <I18nProvider>
+          <AuthProvider>
+            <EditorView
+              owner="octocat"
+              repo="site"
+              path="index.html"
+              backTo="/pages"
+              backLabel="Pages"
+            />
+          </AuthProvider>
+        </I18nProvider>
+      </>,
+    );
+    await waitFor(() => { expect(container.querySelector('textarea')).not.toBeNull(); });
+
+    expect(screen.getByRole('button', { name: 'Beacons', pressed: true })).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Editable blocks', pressed: false })).not.toBeNull();
+  });
 });
 
 /** Renders children under a memory router at /editor (useBlocker requires a data router). */
