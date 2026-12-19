@@ -86,11 +86,13 @@ export const reviewRoutes = {
       // must never appear twice in the queue, whatever spelling of the
       // repository produced it.
       const seen = new Set<string>();
+      const failures: unknown[] = [];
       for (const { owner, repo } of repos.values()) {
         let open: GitHubPullRequest[];
         try {
           open = await client.listOpenPullRequests(owner, repo);
-        } catch {
+        } catch (error) {
+          failures.push(error);
           continue; // one unreachable repo must not hide the rest of the queue
         }
         for (const pr of open) {
@@ -113,6 +115,17 @@ export const reviewRoutes = {
             label: record?.label ?? null,
           });
         }
+      }
+      // A queue that is empty only because every listing failed is NOT empty
+      // (review 2026-12-19, finding 6): surface the first failure — a dead
+      // admin token signs out, a rate limit asks for a retry — the same rule
+      // as the deploy routes.
+      if (pulls.length === 0 && failures.length > 0) {
+        return mapGitHubError(failures[0], {
+          code: 'github_error',
+          message: 'Failed to load the review queue',
+          status: 502,
+        });
       }
       return json(pulls);
     }
