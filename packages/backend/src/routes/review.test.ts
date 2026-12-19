@@ -891,6 +891,64 @@ describe('review merge/close validation (audit 2026-12-14)', () => {
     expect(github.mergedPulls).not.toContain(7);
   });
 
+  it('refuses a branch update whose second parent is the reviewed head', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
+    branchUpdateLands('e'.repeat(40), ['prod-head', REVIEWED]);
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('review_stale');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('a failing commit lookup at the pre-check answers instead of throwing', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', CLIENT_SAVE));
+    const inner = fetchMock.getMockImplementation()!;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.endsWith(`/commits/${CLIENT_SAVE}`)) {
+          return new Response(JSON.stringify({ message: 'Bad credentials' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return inner(input, init);
+      }),
+    );
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(401);
+    expect(response.headers.get('x-cms-github-token-invalid')).toBe('1');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
+  it('a merge-time 409 with a pin answers review_stale', async () => {
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
+    const inner = fetchMock.getMockImplementation()!;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.endsWith('/pulls/7/merge')) {
+          return new Response(JSON.stringify({ message: 'Head branch was modified.' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return inner(input, init);
+      }),
+    );
+
+    const response = await mergeRequest(7, { headSha: REVIEWED });
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('review_stale');
+    expect(github.mergedPulls).not.toContain(7);
+  });
+
   it('a merge without a head sha is not pinned (direct API call)', async () => {
     github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp', 'open', REVIEWED));
 

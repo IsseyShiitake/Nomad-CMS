@@ -28,7 +28,8 @@ export interface ReviewPullRequest {
   /**
    * Head commit at listing time — the version the admin reviews. Approve
    * sends it back, so the merge refuses a newer head (409 `review_stale`).
-   * Empty when GitHub gave no sha; an empty value pins nothing.
+   * Empty when GitHub gave no sha; an empty value sent back is refused
+   * (400 `invalid_input`).
    */
   headSha: string;
 }

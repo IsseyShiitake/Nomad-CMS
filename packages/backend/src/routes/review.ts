@@ -15,7 +15,13 @@ import type { ReviewMergeResult, ReviewPullRequest } from '@cms/shared';
 import { json, jsonError, readSessionToken } from '../core/http';
 import { ClientStore, SessionManager, resolveEncryptionKey } from '../services/auth';
 import type { GitHubPullRequest } from '../services/github';
-import { GitHubClient, GitHubError, mapGitHubError, isValidOwnerRepo } from '../services/github';
+import {
+  GitHubClient,
+  GitHubError,
+  MergeConflictError,
+  mapGitHubError,
+  isValidOwnerRepo,
+} from '../services/github';
 import { triggerProductionDeploy } from '../services/deploy';
 import type { RouteContext } from './index';
 
@@ -206,14 +212,14 @@ export const reviewRoutes = {
       // commit an earlier branch update left behind. `pinned` is the head
       // the merge is tied to; without a headSha nothing is pinned.
       let pinned = headSha;
-      if (pinned && pr.head.sha !== pinned) {
-        if (!(await isBranchUpdate(client, owner, repo, pr.head.sha, pinned))) {
-          return jsonError('review_stale', REVIEW_STALE_MESSAGE, 409);
-        }
-        pinned = pr.head.sha ?? pinned;
-      }
 
       try {
+        if (pinned && pr.head.sha !== pinned) {
+          if (!(await isBranchUpdate(client, owner, repo, pr.head.sha, pinned))) {
+            return jsonError('review_stale', REVIEW_STALE_MESSAGE, 409);
+          }
+          pinned = pr.head.sha ?? pinned;
+        }
         // Routine staleness first: merge the production branch into the review
         // branch so the merge itself succeeds. A no-op update and a real
         // conflict both answer 422 here — the merge below is the verdict.
@@ -230,7 +236,18 @@ export const reviewRoutes = {
             pinned = updated.head.sha ?? pinned;
           }
         }
-        await client.mergePullRequest(owner, repo, number, pinned ?? undefined);
+        try {
+          await client.mergePullRequest(owner, repo, number, pinned ?? undefined);
+        } catch (error) {
+          // With a pinned sha GitHub's 409 means the head changed during the
+          // call (a content conflict is a 405): the same verdict as the
+          // checks above, so the admin looks again instead of hunting a
+          // conflict that is not there.
+          if (pinned && error instanceof MergeConflictError) {
+            return jsonError('review_stale', REVIEW_STALE_MESSAGE, 409);
+          }
+          throw error;
+        }
         // The merged review branch is deleted BEST-EFFORT (consensus
         // 2026-12-15, superseding Task 11's propagate-then-502 ruling):
         // the merge already succeeded, so every delete failure — a
@@ -248,10 +265,11 @@ export const reviewRoutes = {
           );
         });
       } catch (error) {
-        // Note: an upstream 409 is shaped as MergeConflictError (not a
-        // GitHubError) by the client and therefore lands in mapGitHubError
-        // below — the branch is about 405/422 "not mergeable / conflict"
-        // verdicts only. (The audit's dead 409 branch was removed.)
+        // Note: a 409 from a pinned merge is handled above as review_stale
+        // (MergeConflictError). A 409 from an unpinned merge is shaped as
+        // MergeConflictError (not a GitHubError) by the client and lands in
+        // mapGitHubError below — this branch is about 405/422 "not
+        // mergeable / conflict" verdicts only.
         if (error instanceof GitHubError && (error.status === 405 || error.status === 422)) {
           return jsonError(
             'review_conflict',
