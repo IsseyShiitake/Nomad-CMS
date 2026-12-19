@@ -620,7 +620,7 @@ export class GitHubClient {
    * staleness clearance before merging). `expectedHeadSha` is sent ONLY
    * when given: sending null is rejected by GitHub (422) on every call,
    * which made this step dead (audit 2026-11-15). With a sha the update
-   * aborts (409) if the head moved in the meantime. A no-op update or a
+   * aborts (422) if the head moved in the meantime. A no-op update or a
    * conflict still surface as GitHubError 422 — the caller proceeds to
    * merge and lets a real conflict fail there.
    */
