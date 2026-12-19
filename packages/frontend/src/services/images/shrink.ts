@@ -14,17 +14,19 @@
  * retried as JPEG (white fill) so the photo keeps its resolution instead of
  * walking down to the 640 px floor.
  *
- * The source decode is bounded to a 2000 px long edge when a header probe
- * finds EXIF orientation 1 or no orientation at all, so a 48-100 MP photo
- * never materialises at full size as RGBA. Photos with EXIF orientation 2-8
- * and photos whose header cannot be probed (AVIF, HEIC, unknown) stay on the
- * unbounded decode with the same orientation fallback as before.
+ * The source decode is bounded to a 2000 px long edge only when a header
+ * probe finds EXIF orientation 1 or no orientation at all, so a 48-100 MP
+ * photo never materialises at full size as RGBA. Photos with EXIF orientation
+ * 2-8, WebP/PNG files that may carry EXIF orientation, and photos whose header
+ * cannot be probed (AVIF, HEIC, unknown) stay on the unbounded decode with the
+ * same orientation fallback as before.
  *
  * Named limits: an animated WebP/AVIF over the cap is flattened to a still
  * (animation detection is not affordable here); a transparent PNG that only
  * fits as JPEG loses its transparency (white background); rotated photos
- * (EXIF orientation 2-8) keep the full-size decode; the repository keeps the
- * web-sized image, not the original.
+ * (EXIF orientation 2-8) and WebP/PNG files with EXIF metadata keep the
+ * full-size decode; the repository keeps the web-sized image, not the
+ * original.
  */
 
 import { MAX_IMAGE_BYTES } from '@cms/shared';
@@ -89,10 +91,11 @@ export async function shrinkOversizeImage(file: File): Promise<File> {
  * Decodes an image once for the shrink (and the pick-time readability probe).
  * Very large unrotated photos (EXIF orientation 1 or absent) are bounded to a
  * 2000 px long edge with the aspect ratio preserved. Photos with EXIF
- * orientation 2-8, and photos whose header cannot be probed, keep the
- * existing unbounded decode. When the browser rejects an option the fallback
- * is exactly today's two-step ladder: `{ imageOrientation: 'from-image' }`,
- * then no options at all. The caller owns the bitmap and must close it.
+ * orientation 2-8, WebP/PNG files that may carry EXIF orientation, and photos
+ * whose header cannot be probed keep the existing unbounded decode. When the
+ * browser rejects an option the fallback is exactly today's two-step ladder:
+ * `{ imageOrientation: 'from-image' }`, then no options at all. The caller
+ * owns the bitmap and must close it.
  */
 export async function decodeImage(file: Blob): Promise<ImageBitmap> {
   if (typeof createImageBitmap !== 'function') throw new Error('image_unreadable');

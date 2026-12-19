@@ -36,8 +36,8 @@ function le32(value: number): number[] {
   return [value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff, (value >>> 24) & 0xff];
 }
 
-function exifSegment(orientation: number, littleEndian: boolean): Uint8Array<ArrayBuffer> {
-  const tiff = littleEndian
+function exifTiff(orientation: number, littleEndian: boolean): Uint8Array<ArrayBuffer> {
+  return littleEndian
     ? bytes(
         ascii('II'),
         le16(42),
@@ -62,6 +62,10 @@ function exifSegment(orientation: number, littleEndian: boolean): Uint8Array<Arr
         be16(0),
         be32(0),
       );
+}
+
+function exifSegment(orientation: number, littleEndian: boolean): Uint8Array<ArrayBuffer> {
+  const tiff = exifTiff(orientation, littleEndian);
   const payload = bytes(ascii('Exif\0\0'), tiff);
   return bytes([0xff, 0xe1], be16(payload.length + 2), payload);
 }
@@ -80,15 +84,20 @@ function jpegHeader(width: number, height: number, orientation?: number): Uint8A
   );
 }
 
-function pngHeader(width: number, height: number): Uint8Array<ArrayBuffer> {
+function pngChunk(type: string, data: Uint8Array | number[]): Uint8Array<ArrayBuffer> {
+  return bytes(be32(data.length), ascii(type), data, be32(0));
+}
+
+function pngHeader(
+  width: number,
+  height: number,
+  chunksBeforeIdat: Uint8Array<ArrayBuffer>[] = [],
+): Uint8Array<ArrayBuffer> {
   return bytes(
     [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
-    be32(13),
-    ascii('IHDR'),
-    be32(width),
-    be32(height),
-    [8, 2, 0, 0, 0],
-    be32(0),
+    pngChunk('IHDR', bytes(be32(width), be32(height), [8, 2, 0, 0, 0])),
+    ...chunksBeforeIdat,
+    pngChunk('IDAT', new Uint8Array([0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])),
   );
 }
 
@@ -96,8 +105,9 @@ function gifHeader(width: number, height: number): Uint8Array<ArrayBuffer> {
   return bytes(ascii('GIF89a'), le16(width), le16(height), [0, 0, 0]);
 }
 
-function webpHeader(chunk: Uint8Array): Uint8Array<ArrayBuffer> {
-  return bytes(ascii('RIFF'), le32(chunk.length + 4), ascii('WEBP'), chunk);
+function webpHeader(...chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const body = bytes(...chunks);
+  return bytes(ascii('RIFF'), le32(body.length + 4), ascii('WEBP'), body);
 }
 
 function vp8Chunk(width: number, height: number): Uint8Array<ArrayBuffer> {
@@ -116,17 +126,22 @@ function vp8lChunk(width: number, height: number): Uint8Array<ArrayBuffer> {
   return bytes(ascii('VP8L'), le32(5), [0x2f], le32(bits));
 }
 
-function vp8xChunk(width: number, height: number): Uint8Array<ArrayBuffer> {
+function vp8xChunk(width: number, height: number, flags = 0): Uint8Array<ArrayBuffer> {
   const w = width - 1;
   const h = height - 1;
   return bytes(
     ascii('VP8X'),
     le32(10),
-    [0],
+    [flags],
     [0, 0, 0],
     [w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff],
     [h & 0xff, (h >> 8) & 0xff, (h >> 16) & 0xff],
   );
+}
+
+function webpExifChunk(orientation: number): Uint8Array<ArrayBuffer> {
+  const tiff = exifTiff(orientation, true);
+  return bytes(ascii('EXIF'), le32(tiff.length), tiff);
 }
 
 afterEach(() => {
@@ -190,6 +205,15 @@ describe('parseImageHeader', () => {
     });
   });
 
+  it('returns null for a PNG carrying an eXIf chunk before IDAT', () => {
+    const exif = pngChunk('eXIf', exifTiff(6, true));
+    expect(parseImageHeader(pngHeader(4000, 3000, [exif]))).toBeNull();
+  });
+
+  it('returns null when a PNG chunk walk cannot reach IDAT in the slice', () => {
+    expect(parseImageHeader(pngHeader(1200, 800).slice(0, 33))).toBeNull();
+  });
+
   it('reads GIF screen descriptor dimensions', () => {
     expect(parseImageHeader(gifHeader(500, 400))).toEqual({
       width: 500,
@@ -220,6 +244,16 @@ describe('parseImageHeader', () => {
       height: 900,
       orientation: null,
     });
+  });
+
+  it('returns null for a WebP VP8X chunk with the EXIF flag bit set', () => {
+    expect(parseImageHeader(webpHeader(vp8xChunk(4000, 3000, 0x08)))).toBeNull();
+  });
+
+  it('returns null for a WebP carrying an EXIF chunk in the header slice', () => {
+    expect(
+      parseImageHeader(webpHeader(vp8xChunk(4000, 3000), webpExifChunk(6))),
+    ).toBeNull();
   });
 
   it('returns null for an unprobeable container (AVIF/HEIC or random bytes)', () => {
