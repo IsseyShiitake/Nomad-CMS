@@ -512,7 +512,7 @@
   font-weight: 500;
   text-transform: uppercase;
   letter-spacing: 0.3em;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
   white-space: nowrap;
   transform: translateX(0);
   transition: transform calc(700ms * var(--speed)) var(--lm-ease-inout);
@@ -602,7 +602,7 @@
 }
 
 .split-login .login-card .login-card__field input::placeholder {
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .split-login .login-card .login-card__field input:hover {
@@ -778,7 +778,7 @@
   font-weight: 500;
   text-transform: uppercase;
   letter-spacing: 0.16em;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
   text-align: center;
 }
 

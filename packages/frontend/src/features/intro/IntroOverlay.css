@@ -476,7 +476,7 @@
   letter-spacing: 0.34em;
   text-transform: uppercase;
   text-align: center;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
   opacity: 0;
 }
 

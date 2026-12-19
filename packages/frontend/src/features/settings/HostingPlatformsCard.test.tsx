@@ -76,6 +76,19 @@ describe('HostingPlatformsCard', () => {
     expect(screen.getAllByPlaceholderText('API token')).toHaveLength(2);
   });
 
+  it('names the token and account inputs for screen readers (review 2026-12-19, finding 12)', async () => {
+    vi.mocked(listDeployConnections).mockResolvedValue([]);
+    vi.mocked(getPlatformOAuthStatus).mockResolvedValue([
+      { platform: 'cloudflare', available: false },
+      { platform: 'vercel', available: false },
+    ]);
+
+    renderCard();
+
+    expect(await screen.findAllByLabelText('API token')).toHaveLength(2);
+    expect(screen.getByLabelText('Account ID')).not.toBeNull();
+  });
+
   it('starts the OAuth login and navigates to the authorize URL', async () => {
     vi.mocked(listDeployConnections).mockResolvedValue([]);
     vi.mocked(getPlatformOAuthStatus).mockResolvedValue([

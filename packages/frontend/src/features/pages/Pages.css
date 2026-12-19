@@ -159,7 +159,7 @@
   margin-left: auto;
   font-family: var(--font-mono);
   font-size: 10px;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
   white-space: nowrap;
 }
 
@@ -185,7 +185,7 @@
   font-weight: 600;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .pages-contents__body .page-list {

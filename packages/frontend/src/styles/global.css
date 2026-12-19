@@ -151,7 +151,7 @@ select:focus-visible {
 
 input::placeholder,
 textarea::placeholder {
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 input[type='checkbox'],
@@ -269,7 +269,7 @@ a {
   font-weight: 500;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .sidebar__nav {
@@ -404,7 +404,7 @@ a {
   font-size: 10px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .sidebar__signout {
@@ -1083,7 +1083,7 @@ a {
   width: 15px;
   height: 15px;
   flex: 0 0 auto;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .page-list li:hover .page-list__item > svg {
@@ -1190,7 +1190,7 @@ a {
   font-size: var(--text-xs);
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .not-found__code {
@@ -2125,7 +2125,7 @@ a {
 }
 
 .settings-table th {
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 600;
@@ -2276,7 +2276,7 @@ a {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--lm-ink-faint);
+  color: var(--lm-ink-muted);
 }
 
 .credentials__value {
