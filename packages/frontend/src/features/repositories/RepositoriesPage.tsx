@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { Link, Navigate, useNavigate } from 'react-router';
 import type { Repository } from '@cms/shared';
 import { listDeployProjects, listRepositories } from '@/api';
 import { useAuth, useGithubLogin } from '@/services/auth';
@@ -21,7 +21,7 @@ type VisibilityFilter = 'all' | 'public' | 'private';
  */
 export function RepositoriesPage() {
   const { m } = useI18n();
-  const { isAuthenticated, isLoading: authLoading, login } = useAuth();
+  const { isAuthenticated, isAdmin, isLoading: authLoading, login } = useAuth();
   const { loginError, handleLogin } = useGithubLogin(login);
   const navigate = useNavigate();
   const [repositories, setRepositories] = useState<Repository[]>([]);
@@ -125,6 +125,10 @@ export function RepositoriesPage() {
       </section>
     );
   }
+
+  // A client has no business in the admin workspace (review 2026-12-19,
+  // finding 14): send them to their own area, as the client pages send admins.
+  if (!isAdmin) return <Navigate to="/client" replace />;
 
   const filterLabels: Record<VisibilityFilter, string> = {
     all: m.repositories.filterAll,
