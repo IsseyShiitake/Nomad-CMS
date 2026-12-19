@@ -14,13 +14,22 @@
  * retried as JPEG (white fill) so the photo keeps its resolution instead of
  * walking down to the 640 px floor.
  *
+ * The source decode is bounded to a 2000 px long edge when a header probe
+ * finds EXIF orientation 1 or no orientation at all, so a 48-100 MP photo
+ * never materialises at full size as RGBA. Photos with EXIF orientation 2-8
+ * and photos whose header cannot be probed (AVIF, HEIC, unknown) stay on the
+ * unbounded decode with the same orientation fallback as before.
+ *
  * Named limits: an animated WebP/AVIF over the cap is flattened to a still
  * (animation detection is not affordable here); a transparent PNG that only
- * fits as JPEG loses its transparency (white background); the repository
- * keeps the web-sized image, not the original.
+ * fits as JPEG loses its transparency (white background); rotated photos
+ * (EXIF orientation 2-8) keep the full-size decode; the repository keeps the
+ * web-sized image, not the original.
  */
 
 import { MAX_IMAGE_BYTES } from '@cms/shared';
+import { probeImageHeader } from './probe';
+import type { ImageProbe } from './probe';
 
 /** Long-edge ladder in px: the first rung whose output fits wins; never smaller than the last. */
 const LADDER_PX = [2000, 1000, 640];
@@ -47,19 +56,7 @@ const EXTENSIONS: Record<string, string> = {
  */
 export async function shrinkOversizeImage(file: File): Promise<File> {
   if (file.size <= MAX_IMAGE_BYTES) return file;
-  if (typeof createImageBitmap !== 'function') throw new Error('image_unreadable');
-  let source: ImageBitmap;
-  try {
-    source = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  } catch {
-    // Safari 15 and Firefox 93-110 reject the `from-image` value itself, so
-    // retry without it: a wrongly rotated photo beats a refused one.
-    try {
-      source = await createImageBitmap(file);
-    } catch {
-      throw new Error('image_unreadable');
-    }
-  }
+  const source = await decodeImage(file);
   try {
     // JPEG keeps its format (the input is already in it); anything else
     // asks for WebP — no browser encodes AVIF from a canvas, and Safari's
@@ -86,6 +83,52 @@ export async function shrinkOversizeImage(file: File): Promise<File> {
   } finally {
     source.close();
   }
+}
+
+/**
+ * Decodes an image once for the shrink (and the pick-time readability probe).
+ * Very large unrotated photos (EXIF orientation 1 or absent) are bounded to a
+ * 2000 px long edge with the aspect ratio preserved. Photos with EXIF
+ * orientation 2-8, and photos whose header cannot be probed, keep the
+ * existing unbounded decode. When the browser rejects an option the fallback
+ * is exactly today's two-step ladder: `{ imageOrientation: 'from-image' }`,
+ * then no options at all. The caller owns the bitmap and must close it.
+ */
+export async function decodeImage(file: Blob): Promise<ImageBitmap> {
+  if (typeof createImageBitmap !== 'function') throw new Error('image_unreadable');
+  let probe: ImageProbe | null = null;
+  try {
+    probe = await probeImageHeader(file);
+  } catch {
+    // A failed header read must never refuse the photo: decode as before.
+    probe = null;
+  }
+  const attempts: Array<ImageBitmapOptions | null> = [];
+  if (
+    probe &&
+    (probe.orientation === null || probe.orientation === 1) &&
+    Math.max(probe.width, probe.height) > LADDER_PX[0]!
+  ) {
+    const scale = LADDER_PX[0]! / Math.max(probe.width, probe.height);
+    attempts.push({
+      imageOrientation: 'from-image',
+      resizeWidth: Math.max(1, Math.round(probe.width * scale)),
+      resizeHeight: Math.max(1, Math.round(probe.height * scale)),
+      resizeQuality: 'high',
+    });
+  }
+  // Safari 15 and Firefox 93-110 reject the `from-image` value itself, so
+  // retry without it: a wrongly rotated photo beats a refused one.
+  attempts.push({ imageOrientation: 'from-image' }, null);
+  for (const options of attempts) {
+    try {
+      return options ? await createImageBitmap(file, options) : await createImageBitmap(file);
+    } catch {
+      // Browser rejected this option set (or the image is undecodable);
+      // try the next, older fallback.
+    }
+  }
+  throw new Error('image_unreadable');
 }
 
 /** Draws the bitmap onto a fresh canvas at `scale` and encodes it. */

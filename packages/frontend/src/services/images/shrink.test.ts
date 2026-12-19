@@ -10,6 +10,46 @@ import { shrinkOversizeImage } from './shrink';
 
 const MB = 1024 * 1024;
 
+/** Builds a JPEG whose header carries the dimensions and optional orientation. */
+function jpegHeaderFile(
+  name: string,
+  width: number,
+  height: number,
+  orientation?: number,
+): File {
+  const parts: Uint8Array<ArrayBuffer>[] = [new Uint8Array([0xff, 0xd8])];
+  if (orientation !== undefined) {
+    const payload = new Uint8Array(32);
+    payload.set([0x45, 0x78, 0x69, 0x66, 0, 0], 0);
+    payload.set([0x49, 0x49, 42, 0, 8, 0, 0, 0], 6);
+    payload.set([1, 0], 14);
+    payload.set([0x12, 0x01, 3, 0, 1, 0, 0, 0], 16);
+    payload.set([orientation, 0], 24);
+    parts.push(new Uint8Array([0xff, 0xe1, 0, payload.length + 2]), payload);
+  }
+  parts.push(
+    new Uint8Array([
+      0xff,
+      0xc0,
+      0,
+      11,
+      8,
+      (height >> 8) & 0xff,
+      height & 0xff,
+      (width >> 8) & 0xff,
+      width & 0xff,
+      1,
+      1,
+      0x11,
+      0,
+      0xff,
+      0xda,
+    ]),
+  );
+  const padding = new Uint8Array(3 * MB);
+  return new File([...parts, padding], name, { type: 'image/jpeg' });
+}
+
 /** One recorded canvas rung: the encode request and the canvas geometry. */
 interface RungCall {
   type?: string;
@@ -27,6 +67,7 @@ interface RungCall {
 function stubCanvasApi(
   blobs: Array<Blob | null> | ((type: string | undefined, width: number) => Blob | null),
   bitmapSize = { width: 4000, height: 3000 },
+  decoder?: (file: Blob, options?: ImageBitmapOptions) => Promise<ImageBitmap>,
 ) {
   const calls: RungCall[] = [];
   const context = {
@@ -59,11 +100,12 @@ function stubCanvasApi(
     tagName === 'canvas'
       ? (canvas as unknown as HTMLCanvasElement)
       : realCreateElement(tagName)) as typeof document.createElement);
-  vi.stubGlobal(
-    'createImageBitmap',
-    vi.fn(async () => ({ ...bitmapSize, close: vi.fn() }) as unknown as ImageBitmap),
+  const decode = vi.fn(
+    decoder ??
+      (async () => ({ ...bitmapSize, close: vi.fn() }) as unknown as ImageBitmap),
   );
-  return { calls, context };
+  vi.stubGlobal('createImageBitmap', decode);
+  return { calls, context, decode };
 }
 
 afterEach(() => {
@@ -124,6 +166,119 @@ describe('shrinkOversizeImage (audit follow-up, D9)', () => {
 
     expect(shrunk.size).toBeLessThanOrEqual(MAX_IMAGE_BYTES);
     expect(createImageBitmap).toHaveBeenLastCalledWith(file);
+  });
+
+  it('bounds the decode of a very large unrotated JPEG to a 2000 px long edge', async () => {
+    const jpegFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' });
+    const { calls, decode } = stubCanvasApi(
+      [jpegFits],
+      { width: 4000, height: 3000 },
+      async (_file, options) => ({
+        width: options?.resizeWidth ?? 4000,
+        height: options?.resizeHeight ?? 3000,
+        close: vi.fn(),
+      }) as unknown as ImageBitmap,
+    );
+    const file = jpegHeaderFile('photo.jpg', 4000, 3000);
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, {
+      imageOrientation: 'from-image',
+      resizeWidth: 2000,
+      resizeHeight: 1500,
+      resizeQuality: 'high',
+    });
+    expect(calls.map((call) => [call.width, call.height])).toEqual([[2000, 1500]]);
+  });
+
+  it('bounds the decode when the EXIF orientation is explicitly 1', async () => {
+    const jpegFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' });
+    const { decode } = stubCanvasApi(
+      [jpegFits],
+      { width: 4000, height: 3000 },
+      async (_file, options) => ({
+        width: options?.resizeWidth ?? 4000,
+        height: options?.resizeHeight ?? 3000,
+        close: vi.fn(),
+      }) as unknown as ImageBitmap,
+    );
+    const file = jpegHeaderFile('photo.jpg', 4000, 3000, 1);
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, {
+      imageOrientation: 'from-image',
+      resizeWidth: 2000,
+      resizeHeight: 1500,
+      resizeQuality: 'high',
+    });
+  });
+
+  it('leaves a rotated photo (orientation 6) on the full decode and unchanged ladder', async () => {
+    const tooBig = new Blob([new Uint8Array(2 * MB)], { type: 'image/jpeg' });
+    const jpegFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' });
+    const { calls, decode } = stubCanvasApi((_type, width) =>
+      width === 640 ? jpegFits : tooBig,
+    );
+    const file = jpegHeaderFile('portrait.jpg', 4000, 3000, 6);
+
+    await shrinkOversizeImage(file);
+
+    // Rotation 5-8 swaps the axes, so a resize box computed from raw
+    // dimensions could squash the photo: orientation 2-8 keeps today's path.
+    expect(decode).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+    const options = decode.mock.calls[0]?.[1];
+    expect(options).not.toHaveProperty('resizeWidth');
+    expect(options).not.toHaveProperty('resizeHeight');
+    expect(calls.map((call) => [call.width, call.height])).toEqual([
+      [2000, 1500],
+      [1000, 750],
+      [640, 480],
+    ]);
+  });
+
+  it('falls back to the unchanged two-step decode when resize options are rejected', async () => {
+    const jpegFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' });
+    const seenOptions: Array<ImageBitmapOptions | undefined> = [];
+    const { calls } = stubCanvasApi(
+      [jpegFits],
+      { width: 4000, height: 3000 },
+      async (_file, options) => {
+        seenOptions.push(options);
+        if (options && ('resizeWidth' in options || 'resizeHeight' in options)) {
+          throw new TypeError('resize options not supported');
+        }
+        return { width: 4000, height: 3000, close: vi.fn() } as unknown as ImageBitmap;
+      },
+    );
+    const file = jpegHeaderFile('photo.jpg', 4000, 3000);
+
+    await shrinkOversizeImage(file);
+
+    expect(seenOptions).toHaveLength(2);
+    expect(seenOptions[0]).toMatchObject({
+      imageOrientation: 'from-image',
+      resizeWidth: 2000,
+      resizeHeight: 1500,
+      resizeQuality: 'high',
+    });
+    expect(seenOptions[1]).toEqual({ imageOrientation: 'from-image' });
+    expect(calls[0]).toMatchObject({ width: 2000, height: 1500 });
+  });
+
+  it('decodes an unprobeable oversize file the way it did before (no bounding)', async () => {
+    const jpegFits = new Blob([new Uint8Array(315 * 1024)], { type: 'image/jpeg' });
+    const { calls, decode } = stubCanvasApi([jpegFits]);
+    const file = new File([new Uint8Array(3 * MB)], 'photo.heic', { type: 'image/heic' });
+
+    await shrinkOversizeImage(file);
+
+    expect(decode).toHaveBeenCalledWith(file, { imageOrientation: 'from-image' });
+    const options = decode.mock.calls[0]?.[1];
+    expect(options).not.toHaveProperty('resizeWidth');
+    expect(options).not.toHaveProperty('resizeHeight');
+    expect(calls[0]).toMatchObject({ width: 2000, height: 1500 });
   });
 
   it('passes a file at or under the cap through untouched', async () => {
