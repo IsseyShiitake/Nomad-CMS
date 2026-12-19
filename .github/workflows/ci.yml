@@ -8,6 +8,8 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
 
@@ -47,3 +49,13 @@ jobs:
             }
             console.log('bundle size: ' + (size / 1024).toFixed(1) + ' KiB (budget ' + (budget / 1024) + ' KiB)');
           "
+
+      # The bundle is only proven by running it: these two exercise the
+      # single-file Worker (local wrangler dev, no account) and the
+      # installer. Both are local and need no secrets (review 2026-12-19,
+      # finding 15).
+      - name: Single-file bundle smoke test
+        run: npm run smoke:single
+
+      - name: Installer dry run
+        run: npm run dryrun:single
