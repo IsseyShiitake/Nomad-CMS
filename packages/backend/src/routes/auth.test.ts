@@ -602,6 +602,14 @@ describe('GET /session revocation check (audit 2026-11-15 follow-up)', () => {
     expect(info.reviewRequired).toBe(true);
   });
 
+  it('a language change applies on the next session check, like the review flag (review 2026-12-19, finding 16)', async () => {
+    await patchAccess({ language: 'fr' });
+    const response = await sessionRequest();
+    expect(response.status).toBe(200);
+    const info = ((await response.json()) as { data: { language: string | null } }).data;
+    expect(info.language).toBe('fr');
+  });
+
   it('a revoked access is answered as signed out (data: null)', async () => {
     await patchAccess({ revoked: true });
     const response = await sessionRequest();
@@ -618,7 +626,7 @@ describe('GET /session revocation check (audit 2026-11-15 follow-up)', () => {
   });
 
   /** Local helper: patch the access record. */
-  async function patchAccess(patch: { revoked?: boolean; requireApproval?: boolean }): Promise<void> {
+  async function patchAccess(patch: { revoked?: boolean; requireApproval?: boolean; language?: 'en' | 'fr' }): Promise<void> {
     const store = new ClientStore(kv, KEY);
     await store.update('acme-corp', patch);
   }
