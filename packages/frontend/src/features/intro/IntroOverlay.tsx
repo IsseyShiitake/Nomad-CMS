@@ -164,6 +164,12 @@ export function IntroOverlay({ onDone }: { onDone: () => void }) {
       finish();
       return;
     }
+    // Less motion means no intro at all (review 2026-12-19, finding 13):
+    // the CSS froze the picture, but these timers still held the app back.
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      finish();
+      return;
+    }
     let cancelled = false;
     const fontReady = document.fonts?.ready ?? Promise.resolve();
     const cap = new Promise<void>((resolve) => {
