@@ -513,6 +513,65 @@ describe('review workflow', () => {
     expect(pulls[0]!.number).toBe(7);
   });
 
+  it('answers with the GitHub error instead of an empty queue when every listing fails (review 2026-12-19, finding 6)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 }),
+      ),
+    );
+
+    const response = await reviewRoutes.handle(
+      '/',
+      new Request('http://localhost/api/review', {
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    // A dead admin token signs the admin out; it must not read as "nothing to review".
+    expect(response.status).toBe(401);
+    expect(response.headers.get('x-cms-github-token-invalid')).toBe('1');
+  });
+
+  it('still lists the other repositories when one listing fails (characterization)', async () => {
+    await store.create({
+      clientId: 'acme-corp-2',
+      label: 'ACME Corp 2',
+      repo: { owner: 'octocat', repo: 'other' },
+      createdBy: 'octocat',
+      passwordHash: 'hash',
+      salt: 'salt',
+      githubToken: await store.encryptGitHubToken('ghp_admin'),
+      createdAt: '2026-11-09T00:00:00Z',
+      lastUsedAt: null,
+      revoked: false,
+      requireApproval: true,
+      failedAttempts: 0,
+      lockedUntil: null,
+    });
+    github.openPulls.set('cms/acme-corp', pr(7, 'cms/acme-corp'));
+    const inner = fetchMock.getMockImplementation()!;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes('/repos/octocat/other/pulls')) return new Response(null, { status: 500 });
+        return inner(input, init);
+      }),
+    );
+
+    const response = await reviewRoutes.handle(
+      '/',
+      new Request('http://localhost/api/review', {
+        headers: { Cookie: `__Host-cms_session=${adminSession}` },
+      }),
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    const pulls = await data<Array<{ number: number }>>(response);
+    expect(pulls.map((pull) => pull.number)).toEqual([7]);
+  });
+
   it('maps an upstream 409 merge answer to merge_conflict (no dead success branch)', async () => {
     // The old code treated GitHubError 409 as "already merged, fall through
     // to publishing" — but a 409 never arrives as a GitHubError (the client
